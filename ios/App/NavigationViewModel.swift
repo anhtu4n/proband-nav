@@ -1,0 +1,575 @@
+#if os(iOS)
+import Foundation
+import CoreLocation
+import MapKit
+import UIKit
+import ProBandNavCore
+
+/// ProBandNav v2.0 iOS Navigation Orchestrator:
+/// - $0 Free Motorbike-First Routing (`FreeOSRMRoutingService` avoiding car-only expressways + Apple `MKDirections` fallback)
+/// - 100% Real OpenStreetMap road/waterway vector geometry + speed limits (`maxspeed`) + traffic lights + Phạt Nguội cameras
+/// - Smart Intersection Auto-Zoom & Off-Route Automatic Rerouting
+/// - Thermal-aware scene throttling (prevents Band 9 Pro flash/CPU wear while locked in pocket)
+@MainActor
+public final class NavigationViewModel: NSObject, ObservableObject {
+
+    @Published public var searchQuery: String = ""
+    @Published public var authKeyInput: String = ""
+    @Published public var vehicleProfile: FreeOSRMRoutingService.VehicleProfile = .motorbike
+    @Published public var riderSettings = RiderSmartSettings() {
+        didSet {
+            persistSettingsLocally()
+            bandSession.syncRiderSettings(riderSettings)
+        }
+    }
+
+    @Published public private(set) var isNavigating: Bool = false
+    @Published public private(set) var isLoadingCorridor: Bool = false
+    @Published public private(set) var destinationTitle: String = ""
+    @Published public private(set) var nextRoadName: String = "Chưa có lộ trình"
+    @Published public private(set) var nextManeuver: String = "straight"
+    @Published public private(set) var distanceToNextTurn: Double = 0
+    @Published public private(set) var remainingDistance: Double = 0
+    @Published public private(set) var currentSpeedKmh: Double = 0
+    @Published public private(set) var speedLimitKmh: Int = 50
+    @Published public private(set) var upcomingCameraDistance: Double? = nil
+    @Published public private(set) var upcomingTrafficLightDistance: Double? = nil
+    @Published public private(set) var etaString: String = "--:--"
+    @Published public private(set) var activeRouteCoordinates: [CLLocationCoordinate2D] = []
+    @Published public private(set) var corridorHazards: [OSMCorridorSafetyEngine.SafetyHazardNode] = []
+    @Published public private(set) var lastSceneBytes: Int = 0
+    @Published public private(set) var zoomLevel: Int = 16
+    @Published public private(set) var realRoadCountInTile: Int = 0
+    @Published public private(set) var bannerNotice: String = ""
+
+    public let bandSession = CoreBluetoothBandSession()
+    public let safetyEngine = OSMCorridorSafetyEngine()
+
+    private let locationManager = CLLocationManager()
+    private var osrmSteps: [FreeOSRMRoutingService.RouteStep] = []
+    private var fallbackMkRoute: MKRoute?
+    private var destinationGeo: DarkMiniMapEncoder.GeoPoint?
+    private var routeGeoPoints: [DarkMiniMapEncoder.GeoPoint] = []
+    private var activeScene: DarkMiniMapEncoder.RenderedScene?
+    private var sceneGeneration: Int = 0
+    private var lastSceneUploadTime: Date = .distantPast
+    private var lastLocation: CLLocation?
+    private var offRouteStrikeCount: Int = 0
+    private var isRerouting: Bool = false
+
+    private static let settingsDefaultsKey = "com.probandnav.ios.rider_settings_v2"
+
+    public override init() {
+        super.init()
+        self.authKeyInput = MiFitnessKeyExtractor.loadKeyFromKeychain() ?? ""
+        if let savedData = UserDefaults.standard.data(forKey: Self.settingsDefaultsKey),
+           let decoded = try? JSONDecoder().decode(RiderSmartSettings.self, from: savedData) {
+            self.riderSettings = decoded
+        }
+        bandSession.currentSettings = self.riderSettings
+
+        locationManager.delegate = self
+        locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+        locationManager.distanceFilter = 4
+        locationManager.allowsBackgroundLocationUpdates = true
+        locationManager.pausesLocationUpdatesAutomatically = false
+
+        bandSession.onBandZoomCommand = { [weak self] newZoom in
+            guard let self else { return }
+            self.zoomLevel = max(13, min(18, newZoom))
+            if let loc = self.lastLocation, self.isNavigating {
+                Task { await self.refreshMapScene(around: loc, force: true) }
+            }
+        }
+
+        bandSession.onBandPinCameraCommand = { [weak self] in
+            guard let self else { return }
+            Task { await self.pinCurrentLocationAsSpeedCamera() }
+        }
+
+        bandSession.onBandSettingsChanged = { [weak self] updated in
+            guard let self else { return }
+            self.riderSettings = updated
+        }
+
+        Task {
+            self.corridorHazards = await safetyEngine.allUserAndSeededCameras()
+        }
+    }
+
+    private func persistSettingsLocally() {
+        if let data = try? JSONEncoder().encode(riderSettings) {
+            UserDefaults.standard.set(data, forKey: Self.settingsDefaultsKey)
+        }
+    }
+
+    public func effectiveMetersPerPixel(distanceToTurn: Double) -> Double {
+        var effectiveZoom = zoomLevel
+        // Smart Intersection Auto-Zoom: zoom in clearly when <= 130m from turn
+        if riderSettings.autoIntersectionZoom {
+            if distanceToTurn > 0 && distanceToTurn <= 130 {
+                effectiveZoom = max(effectiveZoom, 17)
+            } else if distanceToTurn > 260 {
+                effectiveZoom = min(effectiveZoom, 16)
+            }
+        }
+        return 0.85 * pow(2.0, Double(16 - effectiveZoom))
+    }
+
+    // MARK: - AuthKey & BLE Setup
+
+    public func importKeysFromMiFitnessFolder(_ folderURL: URL) -> [MiFitnessKeyExtractor.DiscoveredBandKey] {
+        let keys = MiFitnessKeyExtractor.extractKeys(from: folderURL)
+        if let best = keys.first {
+            authKeyInput = best.hexKey
+            _ = MiFitnessKeyExtractor.saveKeyToKeychain(best.hexKey)
+        }
+        return keys
+    }
+
+    public func connectBand() {
+        _ = MiFitnessKeyExtractor.saveKeyToKeychain(authKeyInput)
+        bandSession.currentSettings = riderSettings
+        bandSession.connect(hexAuthKey: authKeyInput)
+    }
+
+    public func installBundledBandApp() {
+        guard let rpkURL = Bundle.main.url(forResource: "com.probandnav.map", withExtension: "rpk"),
+              let rpkData = try? Data(contentsOf: rpkURL) else {
+            return
+        }
+        bandSession.installBundledRpk(rpkData, versionCode: 2)
+    }
+
+    // MARK: - One-Tap Pin Phạt Nguội Camera
+
+    public func pinCurrentLocationAsSpeedCamera() async {
+        let coord: DarkMiniMapEncoder.GeoPoint
+        if let loc = lastLocation {
+            coord = .init(latitude: loc.coordinate.latitude, longitude: loc.coordinate.longitude)
+        } else if let first = routeGeoPoints.first {
+            coord = first
+        } else {
+            return
+        }
+        let node = await safetyEngine.pinUserCamera(at: coord, speedLimit: speedLimitKmh)
+        corridorHazards.append(node)
+        bannerNotice = "Đã ghim Camera Phạt Nguội (\(speedLimitKmh) km/h)!"
+        if let loc = lastLocation, isNavigating {
+            await refreshMapScene(around: loc, force: true)
+        }
+    }
+
+    // MARK: - Quick Nearby POI Search (Gas Station, EV Charger, Parking, Pharmacy)
+
+    public func quickSearchNearby(_ keyword: String) async {
+        searchQuery = keyword
+        await startRouteFromInput()
+    }
+
+    // MARK: - Route Search & Motorbike-Safe Calculation ($0 Free)
+
+    public func startRouteFromInput() async {
+        locationManager.requestAlwaysAuthorization()
+        locationManager.startUpdatingLocation()
+        locationManager.startUpdatingHeading()
+
+        guard let parsed = await GoogleMapsLinkParser.resolveAndParse(searchQuery) else {
+            bannerNotice = "Không nhận diện được địa chỉ hoặc link Google Maps"
+            return
+        }
+
+        let destCoord: DarkMiniMapEncoder.GeoPoint
+        let title: String
+
+        switch parsed {
+        case let .coordinate(lat, lon, label):
+            destCoord = .init(latitude: lat, longitude: lon)
+            title = label ?? String(format: "%.4f, %.4f", lat, lon)
+
+        case let .placeQuery(query):
+            let req = MKLocalSearch.Request()
+            req.naturalLanguageQuery = query
+            if let loc = lastLocation {
+                req.region = MKCoordinateRegion(center: loc.coordinate, latitudinalMeters: 30_000, longitudinalMeters: 30_000)
+            }
+            guard let res = try? await MKLocalSearch(request: req).start(),
+                  let first = res.mapItems.first else {
+                bannerNotice = "Không tìm thấy địa điểm \"\(query)\""
+                return
+            }
+            destCoord = .init(
+                latitude: first.placemark.coordinate.latitude,
+                longitude: first.placemark.coordinate.longitude
+            )
+            title = first.name ?? query
+        }
+
+        self.destinationGeo = destCoord
+        self.destinationTitle = title
+        await computeAndActivateRoute(to: destCoord, title: title)
+    }
+
+    private func computeAndActivateRoute(
+        to destCoord: DarkMiniMapEncoder.GeoPoint,
+        title: String
+    ) async {
+        isLoadingCorridor = true
+        defer { isLoadingCorridor = false }
+
+        let originCoord: DarkMiniMapEncoder.GeoPoint
+        if let loc = lastLocation {
+            originCoord = .init(latitude: loc.coordinate.latitude, longitude: loc.coordinate.longitude)
+        } else {
+            originCoord = .init(latitude: 10.7725, longitude: 106.6980)
+        }
+
+        // 1. Primary $0 Engine: OpenStreetMap OSRM with Motorbike `exclude=motorway`
+        if let osrm = await FreeOSRMRoutingService.calculateRoute(
+            from: originCoord,
+            to: destCoord,
+            profile: vehicleProfile
+        ) {
+            self.osrmSteps = osrm.steps
+            self.fallbackMkRoute = nil
+            self.remainingDistance = osrm.distanceMeters
+            self.routeGeoPoints = osrm.coordinates
+            self.activeRouteCoordinates = osrm.coordinates.map {
+                CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+            }
+        } else {
+            // 2. Fallback $0 Engine: Apple MapKit with Motorbike Expressway Avoidance
+            let dirReq = MKDirections.Request()
+            dirReq.source = MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude: originCoord.latitude, longitude: originCoord.longitude)))
+            dirReq.destination = MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude: destCoord.latitude, longitude: destCoord.longitude)))
+            dirReq.transportType = .automobile
+            dirReq.requestsAlternateRoutes = true
+
+            guard let response = try? await MKDirections(request: dirReq).calculate(),
+                  !response.routes.isEmpty else {
+                bannerNotice = "Không thể tính tuyến đường tới \(title)"
+                return
+            }
+
+            // In Motorbike mode, prefer routes whose advisory notices / step names do not contain "Cao tốc" / "CT"
+            let chosen: MKRoute
+            if vehicleProfile == .motorbike {
+                chosen = response.routes.min(by: { lhs, rhs in
+                    Self.expresswayPenalty(for: lhs) < Self.expresswayPenalty(for: rhs)
+                }) ?? response.routes[0]
+            } else {
+                chosen = response.routes[0]
+            }
+
+            self.fallbackMkRoute = chosen
+            self.osrmSteps = []
+            self.remainingDistance = chosen.distance
+            let count = chosen.polyline.pointCount
+            var coords = [CLLocationCoordinate2D](repeating: kCLLocationCoordinate2DInvalid, count: count)
+            chosen.polyline.getCoordinates(&coords, range: NSRange(location: 0, length: count))
+            self.activeRouteCoordinates = coords
+            self.routeGeoPoints = coords.map { .init(latitude: $0.latitude, longitude: $0.longitude) }
+        }
+
+        // 3. Pre-fetch & cache 100% REAL OpenStreetMap streets, alleys, rivers, speed limits, traffic lights & cameras!
+        await safetyEngine.ensureCorridorLoaded(around: routeGeoPoints, maxCells: 6)
+        let snap = await safetyEngine.snapshotFeatures(around: originCoord)
+        self.corridorHazards = snap.hazards
+        self.realRoadCountInTile = snap.roads.count
+
+        self.isNavigating = true
+        self.offRouteStrikeCount = 0
+        bandSession.launchMapAppOnWrist()
+        bandSession.syncRiderSettings(riderSettings)
+
+        let startLoc = lastLocation ?? CLLocation(latitude: originCoord.latitude, longitude: originCoord.longitude)
+        await refreshMapScene(around: startLoc, force: true)
+        await pushLivePose(for: startLoc)
+    }
+
+    private static func expresswayPenalty(for route: MKRoute) -> Int {
+        var score = 0
+        for step in route.steps {
+            let lower = step.instructions.lowercased()
+            if lower.contains("cao tốc") || lower.contains("expressway") || lower.contains("ct0") || lower.contains("ct.") {
+                score += 1000
+            }
+        }
+        return score
+    }
+
+    public func stopNavigation() {
+        isNavigating = false
+        bandSession.sendStopNavigation()
+        locationManager.stopUpdatingLocation()
+    }
+
+    // MARK: - Real OSM Map Tile Rendering & Thermal-Safe Throttling
+
+    private func refreshMapScene(around location: CLLocation, force: Bool) async {
+        let currentGeo = DarkMiniMapEncoder.GeoPoint(
+            latitude: location.coordinate.latitude,
+            longitude: location.coordinate.longitude
+        )
+        let targetMpp = effectiveMetersPerPixel(distanceToTurn: distanceToNextTurn)
+
+        if !force, let existing = activeScene {
+            // Thermal & Flash Protection: throttle scene rebuilds to at least 5s interval unless rider moved > 95px
+            let sinceLast = Date().timeIntervalSince(lastSceneUploadTime)
+            let offset = DarkMiniMapEncoder.project(
+                point: currentGeo,
+                center: existing.center,
+                metersPerPixel: existing.metersPerPixel
+            )
+            let movedPx = hypot(offset.x - 240.0, offset.y - 240.0)
+            let zoomChanged = abs(existing.metersPerPixel - targetMpp) > 0.12 && sinceLast > 6.0
+            if movedPx < 100.0 && !zoomChanged {
+                return
+            }
+        }
+
+        // Ensure real OSM road network is cached ahead of current location
+        await safetyEngine.ensureCorridorLoaded(around: [currentGeo], maxCells: 2)
+        let realFeatures = await safetyEngine.snapshotFeatures(around: currentGeo)
+        self.realRoadCountInTile = realFeatures.roads.count
+        self.corridorHazards = realFeatures.hazards
+
+        // Shift scene center 42m ahead along heading so rider sees plenty of road ahead
+        let headingRad = max(0, location.course) * .pi / 180.0
+        let lookaheadMeters = 42.0
+        let dLat = (cos(headingRad) * lookaheadMeters) / 111_132.92
+        let dLon = (sin(headingRad) * lookaheadMeters) / (111_412.84 * cos(currentGeo.latitude * .pi / 180.0))
+        let sceneCenter = DarkMiniMapEncoder.GeoPoint(
+            latitude: currentGeo.latitude + dLat,
+            longitude: currentGeo.longitude + dLon
+        )
+
+        let roadPolylines = realFeatures.roads.map {
+            DarkMiniMapEncoder.RoadPolyline(points: $0.coordinates, tier: $0.tier.rawValue)
+        }
+        let waterPolylines = realFeatures.waterways.map { $0.coordinates }
+        let hazardMarkers = realFeatures.hazards.map {
+            DarkMiniMapEncoder.MapHazardMarker(
+                coordinate: $0.coordinate,
+                isSpeedCamera: $0.kind == .speedCamera
+            )
+        }
+
+        // Optional Foreground Apple MKMapSnapshotter base when app is active in foreground & OSM has 0 roads offline
+        var baseOverride: [UInt8]? = nil
+        if roadPolylines.isEmpty && UIApplication.shared.applicationState == .active {
+            baseOverride = await captureAppleMapDarkBase(center: sceneCenter, metersPerPixel: targetMpp)
+        }
+
+        sceneGeneration += 1
+        let sid = "s\(sceneGeneration)"
+        let closestIdx = nearestRoutePointIndex(to: location)
+
+        let rendered = DarkMiniMapEncoder.renderScene(
+            sceneId: sid,
+            center: sceneCenter,
+            metersPerPixel: targetMpp,
+            roads: roadPolylines,
+            waterways: waterPolylines,
+            hazards: hazardMarkers,
+            routePoints: routeGeoPoints,
+            currentRouteIndex: closestIdx,
+            destination: routeGeoPoints.last,
+            baseIndicesOverride: baseOverride
+        )
+        self.activeScene = rendered
+        self.lastSceneBytes = rendered.pngData.count
+        self.lastSceneUploadTime = Date()
+
+        let initProj = DarkMiniMapEncoder.project(point: currentGeo, center: sceneCenter, metersPerPixel: targetMpp)
+        bandSession.streamRenderedScene(
+            rendered,
+            initialDx: initProj.x - 240.0,
+            initialDy: initProj.y - 240.0,
+            initialHeading: max(0, location.course)
+        )
+    }
+
+    private func captureAppleMapDarkBase(
+        center: DarkMiniMapEncoder.GeoPoint,
+        metersPerPixel: Double
+    ) async -> [UInt8]? {
+        let spanMeters = Double(DarkMiniMapEncoder.sceneDimension) * metersPerPixel
+        let opts = MKMapSnapshotter.Options()
+        opts.region = MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: center.latitude, longitude: center.longitude),
+            latitudinalMeters: spanMeters,
+            longitudinalMeters: spanMeters
+        )
+        opts.size = CGSize(width: 480, height: 480)
+        opts.scale = 1.0
+        opts.traitCollection = UITraitCollection(userInterfaceStyle: .dark)
+        if #available(iOS 16.0, *) {
+            let cfg = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
+            cfg.pointOfInterestFilter = .excludingAll
+            cfg.showsTraffic = false
+            opts.preferredConfiguration = cfg
+        }
+        let snapshotter = MKMapSnapshotter(options: opts)
+        guard let snap = try? await snapshotter.start(),
+              let cg = snap.image.cgImage else {
+            return nil
+        }
+        return DarkMiniMapEncoder.quantizeDarkSnapshotCGImage(cg)
+    }
+
+    // MARK: - Sub-100ms Live Pose, Hazard Scanner & Automatic Off-Route Rerouting
+
+    private func pushLivePose(for location: CLLocation) async {
+        guard isNavigating, let scene = activeScene else { return }
+        let geo = DarkMiniMapEncoder.GeoPoint(
+            latitude: location.coordinate.latitude,
+            longitude: location.coordinate.longitude
+        )
+
+        // 1. Check for off-route deviation (> 55m away from route polyline twice in a row)
+        let (lateralM, _) = OSMCorridorSafetyEngine.projectOntoPolyline(point: geo, polyline: routeGeoPoints)
+        if lateralM > 55.0 && !isRerouting, let dest = destinationGeo {
+            offRouteStrikeCount += 1
+            if offRouteStrikeCount >= 2 {
+                isRerouting = true
+                offRouteStrikeCount = 0
+                bandSession.sendRerouteAlert()
+                await computeAndActivateRoute(to: dest, title: destinationTitle)
+                isRerouting = false
+                return
+            }
+        } else {
+            offRouteStrikeCount = 0
+        }
+
+        let closestIdx = nearestRoutePointIndex(to: location)
+        let hazardScan = await safetyEngine.scanUpcomingHazards(
+            rider: geo,
+            routePoints: routeGeoPoints,
+            currentRouteIndex: closestIdx,
+            isMotorbikeMode: vehicleProfile == .motorbike
+        )
+        self.speedLimitKmh = hazardScan.currentRoadSpeedLimit
+        self.upcomingCameraDistance = hazardScan.nearestCameraDistanceMeters
+        self.upcomingTrafficLightDistance = hazardScan.nearestTrafficLightDistanceMeters
+
+        let proj = DarkMiniMapEncoder.project(
+            point: geo,
+            center: scene.center,
+            metersPerPixel: scene.metersPerPixel
+        )
+        let dx = proj.x - 240.0
+        let dy = proj.y - 240.0
+        let speedKmh = max(0, location.speed * 3.6)
+        self.currentSpeedKmh = speedKmh
+
+        updateCurrentStepMetrics(for: location, geo: geo)
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        let avgSpeedMps = max(7.0, location.speed > 2 ? location.speed : 9.5)
+        let etaDate = Date().addingTimeInterval(remainingDistance / avgSpeedMps)
+        self.etaString = formatter.string(from: etaDate)
+
+        bandSession.sendPoseUpdate(
+            sceneId: scene.sceneId,
+            dx: dx,
+            dy: dy,
+            heading: max(0, location.course),
+            speedKmh: speedKmh,
+            speedLimit: speedLimitKmh,
+            maneuver: nextManeuver,
+            distanceMeters: distanceToNextTurn,
+            roadName: nextRoadName,
+            eta: etaString,
+            remainingMeters: remainingDistance,
+            metersPerPixel: scene.metersPerPixel,
+            cameraId: hazardScan.nearestCameraId,
+            cameraDistanceMeters: hazardScan.nearestCameraDistanceMeters,
+            trafficLightId: hazardScan.nearestTrafficLightId,
+            trafficLightDistanceMeters: hazardScan.nearestTrafficLightDistanceMeters
+        )
+    }
+
+    private func updateCurrentStepMetrics(for location: CLLocation, geo: DarkMiniMapEncoder.GeoPoint) {
+        if !osrmSteps.isEmpty {
+            var bestStep: FreeOSRMRoutingService.RouteStep?
+            var bestDist = Double.greatestFiniteMagnitude
+            for step in osrmSteps {
+                let d = OSMCorridorSafetyEngine.haversineMeters(geo, step.maneuverCoordinate)
+                if d < bestDist && d > 8 {
+                    bestDist = d
+                    bestStep = step
+                    break
+                }
+            }
+            if let st = bestStep {
+                self.distanceToNextTurn = bestDist
+                self.nextRoadName = st.instruction
+                self.nextManeuver = st.maneuverCode
+            }
+        } else if let route = fallbackMkRoute {
+            for step in route.steps where !step.instructions.isEmpty {
+                let count = step.polyline.pointCount
+                guard count > 0 else { continue }
+                var endCoord = kCLLocationCoordinate2DInvalid
+                step.polyline.getCoordinates(&endCoord, range: NSRange(location: count - 1, length: 1))
+                let d = location.distance(from: CLLocation(latitude: endCoord.latitude, longitude: endCoord.longitude))
+                if d > 8 {
+                    self.distanceToNextTurn = d
+                    self.nextRoadName = step.instructions
+                    self.nextManeuver = classifyManeuver(from: step.instructions)
+                    break
+                }
+            }
+        }
+
+        if let dest = routeGeoPoints.last {
+            self.remainingDistance = OSMCorridorSafetyEngine.haversineMeters(geo, dest)
+            if self.remainingDistance < 25 {
+                self.nextManeuver = "arrive"
+                self.nextRoadName = "Đã đến \(destinationTitle)"
+                self.distanceToNextTurn = self.remainingDistance
+            }
+        }
+    }
+
+    private func classifyManeuver(from instruction: String) -> String {
+        let s = instruction.lowercased()
+        if s.contains("quay đầu") || s.contains("u-turn") { return "uturn" }
+        if s.contains("vòng xuyến") || s.contains("roundabout") { return "roundabout" }
+        if s.contains("chếch sang trái") || s.contains("slight left") { return "slight_left" }
+        if s.contains("chếch sang phải") || s.contains("slight right") { return "slight_right" }
+        if s.contains("trái") || s.contains("left") { return "left" }
+        if s.contains("phải") || s.contains("right") { return "right" }
+        return "straight"
+    }
+
+    private func nearestRoutePointIndex(to location: CLLocation) -> Int {
+        var bestIdx = 0
+        var bestDist = Double.greatestFiniteMagnitude
+        for (idx, pt) in routeGeoPoints.enumerated() {
+            let d = hypot(pt.latitude - location.coordinate.latitude, pt.longitude - location.coordinate.longitude)
+            if d < bestDist {
+                bestDist = d
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+}
+
+extension NavigationViewModel: CLLocationManagerDelegate {
+    nonisolated public func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let latest = locations.last, latest.horizontalAccuracy >= 0, latest.horizontalAccuracy <= 65 else { return }
+        Task { @MainActor in
+            self.lastLocation = latest
+            if self.isNavigating {
+                await self.refreshMapScene(around: latest, force: false)
+                await self.pushLivePose(for: latest)
+            }
+        }
+    }
+}
+#endif

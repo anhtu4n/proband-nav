@@ -1,0 +1,32 @@
+name: ProBandNav
+options:
+  bundleIdPrefix: com.probandnav
+  deploymentTarget:
+    iOS: "16.4"
+packages:
+  ProBandNavCore:
+    path: ProBandNavCore
+targets:
+  ProBandNav:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+          - Resources/**
+      - path: App/Resources
+        buildPhase: resources
+    info:
+      path: App/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.probandnav.ios
+        SWIFT_VERSION: "5.10"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    dependencies:
+      - package: ProBandNavCore
+        product: ProBandNavCore

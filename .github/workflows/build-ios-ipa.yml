@@ -1,0 +1,92 @@
+name: Build & Release ProBandNav 2.0 iOS IPA & Band 9 Pro+ RPK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa-and-rpk:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Prepare RSA signing certificate for RPK
+        run: |
+          mkdir -p band-app/sign/release band-app/sign/debug
+          if [ -n "${RPK_PRIVATE_PEM:-}" ] && [ -n "${RPK_CERT_PEM:-}" ]; then
+            printf "%s" "$RPK_PRIVATE_PEM" > band-app/sign/release/private.pem
+            printf "%s" "$RPK_CERT_PEM" > band-app/sign/release/certificate.pem
+          elif [ ! -f band-app/sign/release/private.pem ]; then
+            openssl req -newkey rsa:2048 -nodes \
+              -keyout band-app/sign/release/private.pem \
+              -x509 -days 3650 \
+              -out band-app/sign/release/certificate.pem \
+              -subj "/C=VN/ST=HCM/L=HCM/O=ProBandNav/OU=Wearable/CN=com.probandnav.map"
+          fi
+          cp band-app/sign/release/*.pem band-app/sign/debug/
+        env:
+          RPK_PRIVATE_PEM: ${{ secrets.RPK_PRIVATE_PEM }}
+          RPK_CERT_PEM: ${{ secrets.RPK_CERT_PEM }}
+
+      - name: Build & verify Xiaomi Vela Band 9 Pro+ v2.0 (.rpk)
+        working-directory: band-app
+        run: |
+          rm -rf src/common/icons
+          python3 ../tools/generate_rgba_icons.py
+          npm install --no-audit --no-fund
+          npm run release
+          npm test
+          cp dist/com.probandnav.map.release.2.0.0.rpk ../ios/App/Resources/com.probandnav.map.rpk
+
+      - name: Run Swift Core Protocol, OSM Safety & True-Black Map PNG Tests
+        working-directory: ios/ProBandNavCore
+        run: swift test
+
+      - name: Generate Xcode project & compile unsigned iOS IPA
+        working-directory: ios
+        run: |
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+          xcodebuild \
+            -project ProBandNav.xcodeproj \
+            -scheme ProBandNav \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/ProBandNav.app Payload/
+          zip -qry ProBandNav-v2.0-unsigned.ipa Payload
+
+      - name: Upload Actions Artifacts (IPA + Band 9 Pro RPK)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProBandNav-v2.0-iOS-and-Band9Pro
+          path: |
+            ios/ProBandNav-v2.0-unsigned.ipa
+            band-app/dist/com.probandnav.map.release.2.0.0.rpk
+
+      - name: Publish Direct Download Release (v2.0.0)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v2.0.0"
+          gh release delete "$TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$TAG" \
+            ios/ProBandNav-v2.0-unsigned.ipa \
+            band-app/dist/com.probandnav.map.release.2.0.0.rpk \
+            --title "ProBandNav v2.0.0 (iPhone IPA + Xiaomi Band 9 Pro / 10 Pro / 11 Pro RPK)" \
+            --notes "Bản phát hành tự động ProBandNav v2.0: Bản đồ đường phố thực OpenStreetMap $0, Cảnh báo Phạt nguội / Cột đèn giao thông / Tốc độ, Rung đa nhịp tùy chỉnh & Chế độ Luôn sáng True-Black AMOLED mát máy cho Xiaomi Band 9 Pro trở lên. Tải ProBandNav-v2.0-unsigned.ipa và cài vào iPhone bằng Sideloadly hoặc AltStore."

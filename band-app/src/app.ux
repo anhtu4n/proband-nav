@@ -1,0 +1,10 @@
+<script>
+export default {
+  globalData: {
+    appVersion: "1.0.0",
+    targetModelFamily: "Xiaomi Smart Band Pro (9 Pro+)"
+  },
+  onCreate() {},
+  onDestroy() {}
+}
+</script>

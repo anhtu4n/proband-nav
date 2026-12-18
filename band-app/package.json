@@ -1,0 +1,14 @@
+{
+  "name": "proband-nav-band",
+  "version": "1.0.0",
+  "description": "60Hz Dark Mini-Map Navigation Vela Quick App for Xiaomi Smart Band 9 Pro / 10 Pro / 11 Pro (336x480)",
+  "private": true,
+  "scripts": {
+    "build": "aiot build",
+    "release": "aiot release",
+    "test": "node test/verify-rpk.mjs"
+  },
+  "devDependencies": {
+    "aiot-toolkit": "^1.0.7"
+  }
+}

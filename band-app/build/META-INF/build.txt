@@ -1,0 +1,7 @@
+originType=cmd
+toolkit=1.1.4
+timeStamp=2026-12-18T16:33:13.771Z
+node=v22.23.5
+platform=linux
+arch=x64
+component=false

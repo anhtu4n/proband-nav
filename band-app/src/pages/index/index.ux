@@ -1,0 +1,1726 @@
+<template>
+  <div class="screen" onclick="notifyUserTouch">
+    <!-- 1. Idle / Waiting for iPhone Screen -->
+    <div class="idle-screen" if="{{ viewState === 'idle' }}">
+      <image class="idle-logo" src="/common/logo.png" />
+      <text class="idle-title">ProBand Map 2.0</text>
+      <text class="idle-sub">{{ deviceModelLabel }} • Luôn sáng Eco</text>
+
+      <div class="status-pill">
+        <div class="{{ bleConnected ? 'dot-ok' : 'dot-wait' }}"></div>
+        <text class="status-text">{{ statusHeadline }}</text>
+      </div>
+
+      <text class="idle-hint">{{ statusDetail }}</text>
+
+      <div class="idle-actions">
+        <div class="demo-btn" onclick="startLocalPreview">
+          <text class="demo-btn-text">Xem thử</text>
+        </div>
+        <div class="cfg-btn" onclick="openSettings">
+          <text class="cfg-btn-text">Cài đặt Rung/Pin</text>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2. On-Wrist Quick Settings Screen (Haptics, Eco Brightness, Band GNSS) -->
+    <div class="settings-screen" if="{{ viewState === 'settings' }}">
+      <div class="settings-header">
+        <text class="settings-title">Tối ưu Band 9 Pro</text>
+        <div class="close-btn" onclick="closeSettings">
+          <text class="close-btn-text">Đóng</text>
+        </div>
+      </div>
+
+      <div class="setting-row" onclick="toggleMasterVibrate">
+        <text class="setting-label">Rung cảnh báo tổng</text>
+        <text class="{{ masterVibrate ? 'val-on' : 'val-off' }}">{{ masterVibrate ? 'BẬT' : 'TẮT' }}</text>
+      </div>
+
+      <div class="setting-row" onclick="toggleCameraVibrate">
+        <text class="setting-label">Rung Phạt nguội (3 nhịp)</text>
+        <text class="{{ vibrateCamera ? 'val-on' : 'val-off' }}">{{ vibrateCamera ? 'BẬT' : 'TẮT' }}</text>
+      </div>
+
+      <div class="setting-row" onclick="toggleLightVibrate">
+        <text class="setting-label">Báo Cột đèn giao thông</text>
+        <text class="{{ vibrateTrafficLight ? 'val-on' : 'val-off' }}">{{ vibrateTrafficLight ? 'BẬT' : 'TẮT' }}</text>
+      </div>
+
+      <div class="setting-row" onclick="toggleEcoDimmer">
+        <text class="setting-label">Sáng liên tục + Hạ sáng Eco</text>
+        <text class="{{ ecoDimmer ? 'val-on' : 'val-off' }}">{{ ecoDimmer ? 'MÁT MÁY' : 'TỐI ĐA' }}</text>
+      </div>
+
+      <div class="setting-row" onclick="toggleBandGnss">
+        <text class="setting-label">GPS độc lập trên Band</text>
+        <text class="{{ useBandGnssBackup ? 'val-warn' : 'val-on' }}">{{ useBandGnssBackup ? 'BẬT' : 'TIẾT KIỆM' }}</text>
+      </div>
+    </div>
+
+    <!-- 3. Active Navigation Screen (336 x 480 True-Black AMOLED) -->
+    <div class="nav-screen" if="{{ viewState === 'navigating' }}">
+      <!-- Top Turn-by-Turn Header (336 x 96) - Tap to toggle Map <-> Giant HUD -->
+      <div class="{{ imminentTurn ? 'top-hud-imminent' : 'top-hud' }}" onclick="toggleHudMode">
+        <div class="turn-icon-wrap">
+          <image class="turn-icon" src="{{ turnIcon }}" />
+        </div>
+        <div class="turn-info">
+          <div class="turn-dist-row">
+            <text class="turn-dist">{{ turnDistanceText }}</text>
+            <div class="limit-badge" if="{{ speedLimit > 0 }}">
+              <text class="limit-text">{{ speedLimit }}</text>
+            </div>
+          </div>
+          <text class="turn-road">{{ roadName }}</text>
+        </div>
+      </div>
+
+      <!-- Mode A: Real Dark Mini-Map Viewport (336 x 324) -->
+      <stack class="map-viewport" if="{{ !giantHudMode }}">
+        <div class="map-placeholder" if="{{ !hasConfirmedScene }}">
+          <div class="grid-h1"></div>
+          <div class="grid-h2"></div>
+          <div class="grid-v1"></div>
+          <div class="grid-v2"></div>
+          <text class="loading-map-text">{{ loadingSceneText }}</text>
+        </div>
+
+        <!-- Double-buffered Slot A (480x480) -->
+        <image
+          if="{{ uriA !== '' }}"
+          src="{{ uriA }}"
+          style="width: 480px; height: 480px; opacity: {{ activeSlot === 'A' ? 1 : 0 }}; left: {{ mapLeft }}px; top: {{ mapTop }}px; transform: rotate({{ mapRotateDeg }}deg);"
+          oncomplete="onSlotAComplete"
+          onerror="onSlotAError"
+        />
+
+        <!-- Double-buffered Slot B (480x480) -->
+        <image
+          if="{{ uriB !== '' }}"
+          src="{{ uriB }}"
+          style="width: 480px; height: 480px; opacity: {{ activeSlot === 'B' ? 1 : 0 }}; left: {{ mapLeft }}px; top: {{ mapTop }}px; transform: rotate({{ mapRotateDeg }}deg);"
+          oncomplete="onSlotBComplete"
+          onerror="onSlotBError"
+        />
+
+        <!-- Rider Puck pinned at (168, 196) -->
+        <image
+          class="rider-puck"
+          src="/common/v2icons/rider_puck.png"
+          style="transform: rotate({{ puckRotateDeg }}deg);"
+        />
+
+        <!-- Priority Smart Hazard Pill 1: Phạt Nguội / Speed Camera -->
+        <div class="cam-alert-pill" if="{{ camDist > 0 && camDist <= 400 }}">
+          <image class="hazard-icon" src="/common/v2icons/speed_camera.png" />
+          <text class="cam-alert-text">PHẠT NGUỘI {{ camDistText }}</text>
+        </div>
+
+        <!-- Priority Smart Hazard Pill 2: Traffic Signal (shown when no camera banner active) -->
+        <div class="light-alert-pill" if="{{ (camDist <= 0 || camDist > 400) && lightDist > 0 && lightDist <= 180 }}">
+          <image class="hazard-icon" src="/common/v2icons/traffic_light.png" />
+          <text class="light-alert-text">ĐÈN GT {{ lightDistText }}</text>
+        </div>
+
+        <!-- Priority Smart Hazard Pill 3: Over-Speed or Custom Toast -->
+        <div class="speed-alert-pill" if="{{ isOverSpeed && (camDist <= 0 || camDist > 400) }}">
+          <text class="speed-alert-text">QUÁ TỐC ĐỘ {{ currentSpeed }}/{{ speedLimit }}</text>
+        </div>
+
+        <div class="toast-pill" if="{{ toastText !== '' }}">
+          <text class="toast-text">{{ toastText }}</text>
+        </div>
+
+        <!-- Orientation Toggle (Top-Right) -->
+        <div class="orient-btn" onclick="toggleOrientation">
+          <text class="orient-text">{{ northUpMode ? 'BẮC' : 'HƯỚNG' }}</text>
+        </div>
+
+        <!-- One-Tap Pin Phạt Nguội Camera Button (Bottom-Left of Map) -->
+        <div class="pin-cam-btn" onclick="pinCameraOnWrist">
+          <image class="pin-cam-icon" src="/common/v2icons/speed_camera.png" />
+          <text class="pin-cam-text">+CAM</text>
+        </div>
+
+        <!-- Zoom Controls (Bottom-Right of Map) -->
+        <div class="zoom-col">
+          <div class="zoom-btn" onclick="zoomIn">
+            <text class="zoom-text">+</text>
+          </div>
+          <div class="zoom-btn" onclick="zoomOut">
+            <text class="zoom-text">-</text>
+          </div>
+        </div>
+      </stack>
+
+      <!-- Mode B: High-Contrast Giant Turn & Hazard HUD (336 x 324) -->
+      <div class="giant-hud" if="{{ giantHudMode }}" onclick="toggleHudMode">
+        <div class="cam-alert-pill-inline" if="{{ camDist > 0 && camDist <= 400 }}">
+          <image class="hazard-icon" src="/common/v2icons/speed_camera.png" />
+          <text class="cam-alert-text">PHẠT NGUỘI {{ camDistText }}</text>
+        </div>
+        <div class="{{ imminentTurn ? 'giant-plate-imminent' : 'giant-plate' }}">
+          <image class="giant-icon" src="{{ turnIcon }}" />
+        </div>
+        <text class="giant-dist">{{ turnDistanceText }}</text>
+        <text class="giant-road">{{ roadName }}</text>
+        <text class="giant-hint">Chạm để quay lại Bản đồ thực</text>
+      </div>
+
+      <!-- Bottom Telemetry & Quick-Settings Bar (336 x 60 True Black) -->
+      <div class="bottom-bar">
+        <div class="speed-box">
+          <text class="{{ isOverSpeed ? 'speed-val-warn' : 'speed-val' }}">{{ currentSpeed }}</text>
+          <text class="speed-unit">km/h</text>
+        </div>
+
+        <div class="trip-meta">
+          <text class="eta-text">{{ etaText }}</text>
+          <text class="remain-text">{{ remainDistanceText }}</text>
+        </div>
+
+        <div class="gear-hit" onclick="openSettings">
+          <div class="{{ bleConnected ? 'ble-dot-on' : 'ble-dot-off' }}"></div>
+          <image class="gear-icon" src="/common/v2icons/settings_gear.png" />
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script>
+import interconnect from "@system.interconnect"
+import file from "@system.file"
+import brightness from "@system.brightness"
+import vibrator from "@system.vibrator"
+import geolocation from "@system.geolocation"
+import device from "@system.device"
+import storage from "@system.storage"
+
+import {
+  MAX_SCENE_BYTES,
+  DEFAULT_RIDER_SETTINGS,
+  decodeBase64Into,
+  fnv1aHex,
+  validateMapImageBytes,
+  computeSceneTransform,
+  createMotionState,
+  planHapticPulses,
+  computeTargetBrightness,
+  maneuverIconPath,
+  formatDistanceText
+} from "../../common/protocol.js"
+
+export default {
+  private: {
+    viewState: "idle",
+    prevViewState: "idle",
+    bleConnected: false,
+    deviceModelLabel: "Xiaomi Band 9 Pro+",
+    screenWidthPx: 336,
+    screenHeightPx: 480,
+    statusHeadline: "Đang chờ iPhone...",
+    statusDetail: "Màn hình luôn giữ sáng thông minh & chống nóng máy khi dẫn đường",
+
+    // Rider Smart Preferences (persisted in @system.storage & synced with iPhone)
+    masterVibrate: true,
+    vibrateTurns: true,
+    vibrateCamera: true,
+    vibrateSpeed: true,
+    vibrateTrafficLight: true,
+    ecoDimmer: true,
+    ecoBrightness: 95,
+    activeBrightness: 220,
+    useBandGnssBackup: false,
+    speedToleranceKmh: 3,
+
+    // Navigation & Smart Safety Alerts
+    turnIcon: "/common/v2icons/turn_straight.png",
+    turnDistanceText: "-- m",
+    turnDistMeters: 999,
+    roadName: "Đang định vị tuyến đường",
+    currentSpeed: 0,
+    speedLimit: 0,
+    isOverSpeed: false,
+    imminentTurn: false,
+    etaText: "--:--",
+    remainDistanceText: "-- km",
+    camDist: 0,
+    camDistText: "",
+    lightDist: 0,
+    lightDistText: "",
+    toastText: "",
+
+    // Map Viewport & Double-Buffer State
+    giantHudMode: false,
+    northUpMode: false,
+    hasConfirmedScene: false,
+    loadingSceneText: "Đang nạp bản đồ thực OSM...",
+    activeSlot: "A",
+    uriA: "",
+    uriB: "",
+    mapLeft: -72,
+    mapTop: -44,
+    mapRotateDeg: 0,
+    puckRotateDeg: 0,
+    zoomLevel: 16
+  },
+
+  onInit() {
+    this._destroyed = false
+    this._helloAttempts = 0
+    this._welcomed = false
+    this._motion = createMotionState()
+    this._activeSceneId = ""
+    this._pendingTransfer = null
+    this._pendingDecode = null
+
+    // Alert deduplication & cooldown tracking
+    this._lastPrepTurnKey = ""
+    this._lastImmTurnKey = ""
+    this._lastCamAlertId = ""
+    this._lastLightAlertId = ""
+    this._lastOverspeedBuzzAt = 0
+    this._lastTouchAt = Date.now()
+    this._appliedBrightness = -1
+    this._gnssSubscribed = false
+
+    this.ensureAlwaysOnScreen()
+    this.loadSavedSettings()
+    this.detectBandInfo()
+    this.cleanupOldSceneFiles()
+    this.setupInterconnect()
+    this.startAdaptiveGovernor()
+  },
+
+  onShow() {
+    // Re-assert KeepScreenOn whenever user returns to app or clears a system notification
+    this.ensureAlwaysOnScreen()
+    this._lastTouchAt = Date.now()
+    this.applySmartBrightness()
+  },
+
+  onDestroy() {
+    this._destroyed = true
+    if (this._helloTimer) clearInterval(this._helloTimer)
+    if (this._activeLoopTimer) clearTimeout(this._activeLoopTimer)
+    if (this._keepAwakeTimer) clearInterval(this._keepAwakeTimer)
+    if (this._localPreviewTimer) clearInterval(this._localPreviewTimer)
+    if (this._toastTimer) clearTimeout(this._toastTimer)
+    this.stopBandGnss()
+    try {
+      brightness.setKeepScreenOn({ keepScreenOn: false })
+    } catch (e) {}
+  },
+
+  ensureAlwaysOnScreen() {
+    // Hardware-safe Always-On during navigation: NEVER call getMode/setMode on Vela OS.
+    try {
+      brightness.setKeepScreenOn({ keepScreenOn: true })
+    } catch (e) {}
+    if (!this._keepAwakeTimer) {
+      const self = this
+      this._keepAwakeTimer = setInterval(function () {
+        if (self._destroyed) return
+        try {
+          brightness.setKeepScreenOn({ keepScreenOn: true })
+        } catch (e) {}
+        self.applySmartBrightness()
+      }, 20000)
+    }
+  },
+
+  currentSettingsSnapshot() {
+    return {
+      masterVibrate: this.masterVibrate,
+      vibrateTurns: this.vibrateTurns,
+      vibrateCamera: this.vibrateCamera,
+      vibrateSpeed: this.vibrateSpeed,
+      vibrateTrafficLight: this.vibrateTrafficLight,
+      ecoDimmer: this.ecoDimmer,
+      ecoBrightness: this.ecoBrightness,
+      activeBrightness: this.activeBrightness,
+      useBandGnssBackup: this.useBandGnssBackup,
+      speedToleranceKmh: this.speedToleranceKmh
+    }
+  },
+
+  loadSavedSettings() {
+    const self = this
+    try {
+      storage.get({
+        key: "pbn_settings_v2",
+        success(raw) {
+          if (self._destroyed || !raw) return
+          try {
+            const cfg = JSON.parse(raw)
+            self.applySettingsObject(cfg, false)
+          } catch (e) {}
+        }
+      })
+    } catch (e) {}
+  },
+
+  saveSettings() {
+    const snap = this.currentSettingsSnapshot()
+    try {
+      storage.set({
+        key: "pbn_settings_v2",
+        value: JSON.stringify(snap)
+      })
+    } catch (e) {}
+  },
+
+  applySettingsObject(cfg, persist) {
+    if (!cfg || typeof cfg !== "object") return
+    if (typeof cfg.masterVibrate === "boolean") this.masterVibrate = cfg.masterVibrate
+    if (typeof cfg.vibrateTurns === "boolean") this.vibrateTurns = cfg.vibrateTurns
+    if (typeof cfg.vibrateCamera === "boolean") this.vibrateCamera = cfg.vibrateCamera
+    if (typeof cfg.vibrateSpeed === "boolean") this.vibrateSpeed = cfg.vibrateSpeed
+    if (typeof cfg.vibrateTrafficLight === "boolean") this.vibrateTrafficLight = cfg.vibrateTrafficLight
+    if (typeof cfg.ecoDimmer === "boolean") this.ecoDimmer = cfg.ecoDimmer
+    if (typeof cfg.ecoBrightness === "number") this.ecoBrightness = cfg.ecoBrightness
+    if (typeof cfg.activeBrightness === "number") this.activeBrightness = cfg.activeBrightness
+    if (typeof cfg.speedToleranceKmh === "number") this.speedToleranceKmh = cfg.speedToleranceKmh
+    if (typeof cfg.useBandGnssBackup === "boolean") {
+      this.useBandGnssBackup = cfg.useBandGnssBackup
+      if (this.useBandGnssBackup) this.startBandGnss()
+      else this.stopBandGnss()
+    }
+    if (persist) this.saveSettings()
+    this.applySmartBrightness()
+  },
+
+  applySmartBrightness() {
+    const target = computeTargetBrightness(
+      {
+        recentTouch: Date.now() - this._lastTouchAt < 8000,
+        isOverSpeed: this.isOverSpeed,
+        turnDist: this.turnDistMeters,
+        camDist: this.camDist,
+        lightDist: this.lightDist
+      },
+      this.currentSettingsSnapshot()
+    )
+    if (Math.abs(target - this._appliedBrightness) >= 10) {
+      this._appliedBrightness = target
+      try {
+        brightness.setValue({ value: target })
+      } catch (e) {}
+    }
+  },
+
+  notifyUserTouch() {
+    this._lastTouchAt = Date.now()
+    this.applySmartBrightness()
+  },
+
+  playHaptic(kind) {
+    const pulses = planHapticPulses(kind, this.currentSettingsSnapshot())
+    if (!pulses || pulses.length === 0) return
+    const self = this
+    for (let i = 0; i < pulses.length; i++) {
+      const mode = pulses[i]
+      if (i === 0) {
+        try {
+          vibrator.vibrate({ mode: mode })
+        } catch (e) {}
+      } else {
+        setTimeout(function () {
+          if (self._destroyed) return
+          try {
+            vibrator.vibrate({ mode: mode })
+          } catch (e) {}
+        }, i * 210)
+      }
+    }
+  },
+
+  showToast(msg) {
+    this.toastText = msg
+    const self = this
+    if (this._toastTimer) clearTimeout(this._toastTimer)
+    this._toastTimer = setTimeout(function () {
+      if (!self._destroyed) self.toastText = ""
+    }, 2600)
+  },
+
+  detectBandInfo() {
+    const self = this
+    try {
+      device.getInfo({
+        success(info) {
+          if (self._destroyed || !info) return
+          if (info.screenWidth) self.screenWidthPx = info.screenWidth
+          if (info.screenHeight) self.screenHeightPx = info.screenHeight
+          if (info.model || info.product) {
+            self.deviceModelLabel = String(info.model || info.product)
+          }
+        }
+      })
+    } catch (e) {}
+  },
+
+  cleanupOldSceneFiles() {
+    try {
+      file.list({
+        uri: "internal://files/",
+        success(res) {
+          if (!res || !Array.isArray(res.fileList)) return
+          for (let i = 0; i < res.fileList.length; i++) {
+            const entry = res.fileList[i]
+            if (!entry || typeof entry.uri !== "string") continue
+            const uri =
+              entry.uri.indexOf("internal://") === 0
+                ? entry.uri
+                : "internal://files/" + entry.uri
+            if (uri.indexOf("internal://files/pbn-scene-") === 0) {
+              try {
+                file.delete({ uri: uri })
+              } catch (e) {}
+            }
+          }
+        }
+      })
+    } catch (e) {}
+  },
+
+  setupInterconnect() {
+    const self = this
+    try {
+      this._conn = interconnect.instance()
+    } catch (e) {
+      this.statusHeadline = "Lỗi khởi tạo kết nối"
+      return
+    }
+
+    this._conn.onopen = function () {
+      if (self._destroyed) return
+      self.bleConnected = true
+      self.statusHeadline = "Đã kết nối iPhone"
+      self._helloAttempts = 0
+      self.sendHello()
+    }
+
+    this._conn.onclose = function () {
+      if (self._destroyed) return
+      self.bleConnected = false
+      self._welcomed = false
+      if (self.viewState === "idle") {
+        self.statusHeadline = "Mất kết nối iPhone"
+      }
+    }
+
+    this._conn.onerror = function () {
+      if (self._destroyed) return
+      self.bleConnected = false
+    }
+
+    this._conn.onmessage = function (evt) {
+      if (self._destroyed || !evt || typeof evt.data !== "string") return
+      self.bleConnected = true
+      self.handleIncomingJson(evt.data)
+    }
+
+    this.sendHello()
+    this._helloTimer = setInterval(function () {
+      if (self._destroyed) return
+      if (!self._welcomed && self._helloAttempts < 10) {
+        self._helloAttempts++
+        self.sendHello()
+      }
+    }, 1500)
+  },
+
+  sendEnvelope(payload) {
+    if (!this._conn || this._destroyed) return
+    try {
+      this._conn.send({
+        data: payload,
+        success() {},
+        fail() {}
+      })
+    } catch (e) {}
+  },
+
+  sendHello() {
+    this.sendEnvelope({
+      t: "hello",
+      v: 2,
+      pkg: "com.probandnav.map",
+      w: this.screenWidthPx,
+      h: this.screenHeightPx,
+      model: this.deviceModelLabel
+    })
+  },
+
+  startBandGnss() {
+    if (this._gnssSubscribed) return
+    const self = this
+    try {
+      geolocation.subscribe({
+        callback(pos) {
+          if (self._destroyed || !pos) return
+          self._gnssSubscribed = true
+          if (typeof pos.speed === "number" && isFinite(pos.speed) && pos.speed >= 0) {
+            if (Date.now() - self._motion.lastPoseAt > 1800) {
+              const kmh = Math.round(pos.speed * 3.6)
+              self.currentSpeed = kmh
+              self.isOverSpeed =
+                self.speedLimit > 0 && kmh > self.speedLimit + self.speedToleranceKmh
+            }
+          }
+        },
+        fail() {
+          self._gnssSubscribed = false
+        }
+      })
+    } catch (e) {
+      this._gnssSubscribed = false
+    }
+  },
+
+  stopBandGnss() {
+    if (!this._gnssSubscribed) return
+    this._gnssSubscribed = false
+    try {
+      geolocation.unsubscribe()
+    } catch (e) {}
+  },
+
+  /**
+   * Adaptive Thermal-Aware Motion Governor:
+   * - Moving/Turning: 40ms (~25 FPS JS -> 60Hz Vela compositor)
+   * - Stopped at Red Light / Settled: 450ms deep-idle sleep (0% CPU heat, 0 DOM writes)
+   */
+  startAdaptiveGovernor() {
+    const self = this
+    function step() {
+      if (self._destroyed) return
+      let nextDelay = 450
+
+      if (self.viewState === "navigating" && !self.giantHudMode) {
+        const res = self._motion.tick(Date.now())
+        if (res.changed) {
+          const tf = computeSceneTransform(
+            self._motion.renderDx,
+            self._motion.renderDy,
+            self._motion.renderHeading,
+            self.northUpMode
+          )
+          if (tf.left !== self.mapLeft) self.mapLeft = tf.left
+          if (tf.top !== self.mapTop) self.mapTop = tf.top
+          if (tf.rotateDeg !== self.mapRotateDeg) self.mapRotateDeg = tf.rotateDeg
+          if (tf.puckRotateDeg !== self.puckRotateDeg) self.puckRotateDeg = tf.puckRotateDeg
+        }
+        nextDelay = res.settled ? 450 : 40
+      }
+
+      self._activeLoopTimer = setTimeout(step, nextDelay)
+    }
+    step()
+  },
+
+  handleIncomingJson(raw) {
+    let msg = null
+    try {
+      msg = JSON.parse(raw)
+    } catch (e) {
+      return
+    }
+    if (!msg || typeof msg.t !== "string") return
+    this._welcomed = true
+
+    switch (msg.t) {
+      case "welcome":
+        this.statusHeadline = "Sẵn sàng dẫn đường 2.0"
+        if (msg.cfg) this.applySettingsObject(msg.cfg, true)
+        break
+
+      case "settings":
+        this.applySettingsObject(msg.cfg, true)
+        this.showToast("Đã đồng bộ cài đặt từ iPhone")
+        break
+
+      case "pose":
+        this.handlePoseMessage(msg)
+        break
+
+      case "scene.begin":
+        this.handleSceneBegin(msg)
+        break
+
+      case "scene.chunk":
+        this.handleSceneChunk(msg)
+        break
+
+      case "scene.end":
+        this.handleSceneEnd(msg)
+        break
+
+      case "reroute":
+        this.showToast("Đang tính lại tuyến...")
+        this.playHaptic("reroute")
+        break
+
+      case "nav.stop":
+        this.viewState = "idle"
+        this.statusHeadline = "Đã hoàn thành chuyến đi"
+        this.camDist = 0
+        this.lightDist = 0
+        break
+    }
+  },
+
+  handlePoseMessage(msg) {
+    if (this._localPreviewTimer) {
+      clearInterval(this._localPreviewTimer)
+      this._localPreviewTimer = null
+    }
+    if (this.viewState === "idle") {
+      this.viewState = "navigating"
+    }
+
+    const now = Date.now()
+    const speedKmh = typeof msg.spd === "number" ? Math.max(0, Math.round(msg.spd)) : this.currentSpeed
+    this.currentSpeed = speedKmh
+    this.speedLimit = typeof msg.lim === "number" ? msg.lim : 0
+
+    const overNow =
+      this.speedLimit > 0 && speedKmh > this.speedLimit + this.speedToleranceKmh
+    this.isOverSpeed = overNow
+    if (overNow && now - this._lastOverspeedBuzzAt > 15000) {
+      this._lastOverspeedBuzzAt = now
+      this.playHaptic("overspeed")
+    }
+
+    if (typeof msg.turn === "string") {
+      this.turnIcon = maneuverIconPath(msg.turn)
+    }
+    if (typeof msg.dist === "number") {
+      this.turnDistMeters = msg.dist
+      this.turnDistanceText = formatDistanceText(msg.dist)
+      this.imminentTurn = msg.dist <= 70
+      this.evaluateTurnHaptics(msg.turnId || msg.road || "", msg.dist)
+    }
+    if (typeof msg.road === "string" && msg.road.length > 0) {
+      this.roadName = msg.road
+    }
+    if (typeof msg.eta === "string") {
+      this.etaText = msg.eta
+    }
+    if (typeof msg.rem === "number") {
+      this.remainDistanceText = formatDistanceText(msg.rem)
+    }
+
+    // Enforcement / Speed Camera ("Phạt nguội") alert
+    if (typeof msg.camDist === "number" && msg.camDist > 0) {
+      this.camDist = Math.round(msg.camDist)
+      this.camDistText = formatDistanceText(this.camDist)
+      const camId = msg.camId || "cam-" + Math.round(this.camDist / 120)
+      if (this.camDist <= 330 && this._lastCamAlertId !== camId) {
+        this._lastCamAlertId = camId
+        this.playHaptic("camera")
+      }
+    } else {
+      this.camDist = 0
+    }
+
+    // Traffic Signal ("Cột đèn giao thông") alert
+    if (typeof msg.lightDist === "number" && msg.lightDist > 0) {
+      this.lightDist = Math.round(msg.lightDist)
+      this.lightDistText = formatDistanceText(this.lightDist)
+      const lightId = msg.lightId || "tl-" + Math.round(this.lightDist / 90)
+      if (this.lightDist <= 140 && this._lastLightAlertId !== lightId) {
+        this._lastLightAlertId = lightId
+        this.playHaptic("traffic_light")
+      }
+    } else {
+      this.lightDist = 0
+    }
+
+    if (!msg.sid || msg.sid === this._activeSceneId || !this.hasConfirmedScene) {
+      this._motion.applyPose(
+        msg.dx || 0,
+        msg.dy || 0,
+        msg.h || 0,
+        speedKmh,
+        msg.mpp || 0.85,
+        now
+      )
+    }
+
+    this.applySmartBrightness()
+
+    if (msg.id) {
+      this.sendEnvelope({ t: "ack", id: msg.id })
+    }
+  },
+
+  evaluateTurnHaptics(turnKey, distMeters) {
+    if (!turnKey) return
+    if (distMeters <= 200 && distMeters > 70 && this._lastPrepTurnKey !== turnKey) {
+      this._lastPrepTurnKey = turnKey
+      this.playHaptic("turn_prepare")
+    }
+    if (distMeters <= 60 && this._lastImmTurnKey !== turnKey) {
+      this._lastImmTurnKey = turnKey
+      this.playHaptic("turn_imminent")
+    }
+  },
+
+  handleSceneBegin(msg) {
+    const total = msg.len
+    const sid = msg.sid
+    const fmt = msg.fmt === "jpg" ? "jpg" : "png"
+    if (!sid || typeof total !== "number" || total <= 32 || total > MAX_SCENE_BYTES) {
+      this.sendEnvelope({ t: "scene.err", sid: sid || "", code: "bad_size" })
+      return
+    }
+    this._pendingTransfer = {
+      sid: sid,
+      fmt: fmt,
+      total: total,
+      received: 0,
+      hash: msg.hash || "",
+      initDx: msg.dx || 0,
+      initDy: msg.dy || 0,
+      initH: msg.h,
+      mpp: msg.mpp || 0.85,
+      buffer: new Uint8Array(total)
+    }
+    if (msg.id) {
+      this.sendEnvelope({ t: "ack", id: msg.id })
+    }
+  },
+
+  handleSceneChunk(msg) {
+    const tr = this._pendingTransfer
+    if (!tr || msg.sid !== tr.sid || typeof msg.off !== "number" || typeof msg.b64 !== "string") {
+      return
+    }
+    if (msg.off < tr.received) {
+      if (msg.id) this.sendEnvelope({ t: "ack", id: msg.id })
+      return
+    }
+    if (msg.off !== tr.received) {
+      this.sendEnvelope({ t: "scene.err", sid: tr.sid, code: "bad_offset", want: tr.received })
+      return
+    }
+    const written = decodeBase64Into(msg.b64, tr.buffer, tr.received)
+    if (written <= 0) {
+      this._pendingTransfer = null
+      this.sendEnvelope({ t: "scene.err", sid: tr.sid, code: "bad_b64" })
+      return
+    }
+    tr.received += written
+    if (msg.id) {
+      this.sendEnvelope({ t: "ack", id: msg.id })
+    }
+  },
+
+  handleSceneEnd(msg) {
+    const tr = this._pendingTransfer
+    if (!tr || msg.sid !== tr.sid) return
+    this._pendingTransfer = null
+
+    if (tr.received !== tr.total) {
+      this.sendEnvelope({ t: "scene.err", sid: tr.sid, code: "incomplete" })
+      return
+    }
+    if (tr.hash && fnv1aHex(tr.buffer, tr.total) !== tr.hash) {
+      this.sendEnvelope({ t: "scene.err", sid: tr.sid, code: "hash_mismatch" })
+      return
+    }
+    if (!validateMapImageBytes(tr.buffer, tr.fmt)) {
+      this.sendEnvelope({ t: "scene.err", sid: tr.sid, code: "invalid_image" })
+      return
+    }
+
+    const targetSlot = this.activeSlot === "A" && this.uriA !== "" ? "B" : "A"
+    const cleanSid = String(tr.sid).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24)
+    const uri = "internal://files/pbn-scene-" + targetSlot.toLowerCase() + "-" + cleanSid + "." + tr.fmt
+    const self = this
+
+    try {
+      file.writeArrayBuffer({
+        uri: uri,
+        buffer: tr.buffer,
+        position: 0,
+        success() {
+          if (self._destroyed) return
+          self._pendingDecode = {
+            slot: targetSlot,
+            uri: uri,
+            sid: tr.sid,
+            initDx: tr.initDx,
+            initDy: tr.initDy,
+            initH: tr.initH,
+            mpp: tr.mpp
+          }
+          if (targetSlot === "A") self.uriA = uri
+          else self.uriB = uri
+        },
+        fail() {
+          self.sendEnvelope({ t: "scene.err", sid: tr.sid, code: "write_failed" })
+        }
+      })
+    } catch (e) {
+      this.sendEnvelope({ t: "scene.err", sid: tr.sid, code: "write_throw" })
+    }
+  },
+
+  promoteDecodedSlot(slot) {
+    const pd = this._pendingDecode
+    if (!pd || pd.slot !== slot) return
+    this._pendingDecode = null
+
+    const prevUri = slot === "A" ? this.uriB : this.uriA
+    this.activeSlot = slot
+    this._activeSceneId = pd.sid
+    this.hasConfirmedScene = true
+    if (this.viewState === "idle") {
+      this.viewState = "navigating"
+    }
+
+    if (pd.mpp > 0.05) this._motion.metersPerPx = pd.mpp
+    this._motion.resetForNewScene(pd.initDx, pd.initDy, pd.initH, Date.now())
+
+    const tf = computeSceneTransform(
+      this._motion.renderDx,
+      this._motion.renderDy,
+      this._motion.renderHeading,
+      this.northUpMode
+    )
+    this.mapLeft = tf.left
+    this.mapTop = tf.top
+    this.mapRotateDeg = tf.rotateDeg
+    this.puckRotateDeg = tf.puckRotateDeg
+
+    this.sendEnvelope({ t: "scene.ok", sid: pd.sid })
+
+    if (prevUri && prevUri !== pd.uri) {
+      try {
+        file.delete({ uri: prevUri })
+      } catch (e) {}
+    }
+  },
+
+  onSlotAComplete() {
+    this.promoteDecodedSlot("A")
+  },
+
+  onSlotBComplete() {
+    this.promoteDecodedSlot("B")
+  },
+
+  onSlotAError() {
+    if (this._pendingDecode && this._pendingDecode.slot === "A") {
+      const badUri = this._pendingDecode.uri
+      const sid = this._pendingDecode.sid
+      this._pendingDecode = null
+      this.uriA = ""
+      try {
+        file.delete({ uri: badUri })
+      } catch (e) {}
+      this.sendEnvelope({ t: "scene.err", sid: sid, code: "decode_failed" })
+    }
+  },
+
+  onSlotBError() {
+    if (this._pendingDecode && this._pendingDecode.slot === "B") {
+      const badUri = this._pendingDecode.uri
+      const sid = this._pendingDecode.sid
+      this._pendingDecode = null
+      this.uriB = ""
+      try {
+        file.delete({ uri: badUri })
+      } catch (e) {}
+      this.sendEnvelope({ t: "scene.err", sid: sid, code: "decode_failed" })
+    }
+  },
+
+  // UI Interactions
+  toggleHudMode() {
+    this.notifyUserTouch()
+    this.giantHudMode = !this.giantHudMode
+  },
+
+  toggleOrientation() {
+    this.notifyUserTouch()
+    this.northUpMode = !this.northUpMode
+    const tf = computeSceneTransform(
+      this._motion.renderDx,
+      this._motion.renderDy,
+      this._motion.renderHeading,
+      this.northUpMode
+    )
+    this.mapLeft = tf.left
+    this.mapTop = tf.top
+    this.mapRotateDeg = tf.rotateDeg
+    this.puckRotateDeg = tf.puckRotateDeg
+  },
+
+  pinCameraOnWrist() {
+    this.notifyUserTouch()
+    this.playHaptic("pin_saved")
+    this.showToast("Đã ghim Camera phạt nguội!")
+    this.sendEnvelope({ t: "cmd.pin_camera" })
+  },
+
+  zoomIn() {
+    this.notifyUserTouch()
+    if (this.zoomLevel < 18) {
+      this.zoomLevel++
+      this.sendEnvelope({ t: "cmd.zoom", z: this.zoomLevel })
+    }
+  },
+
+  zoomOut() {
+    this.notifyUserTouch()
+    if (this.zoomLevel > 13) {
+      this.zoomLevel--
+      this.sendEnvelope({ t: "cmd.zoom", z: this.zoomLevel })
+    }
+  },
+
+  openSettings() {
+    this.notifyUserTouch()
+    this.prevViewState = this.viewState === "settings" ? "idle" : this.viewState
+    this.viewState = "settings"
+  },
+
+  closeSettings() {
+    this.notifyUserTouch()
+    this.saveSettings()
+    this.sendEnvelope({ t: "cmd.sync_settings", cfg: this.currentSettingsSnapshot() })
+    this.viewState = this.prevViewState || "idle"
+  },
+
+  toggleMasterVibrate() {
+    this.masterVibrate = !this.masterVibrate
+    if (this.masterVibrate) this.playHaptic("pin_saved")
+  },
+
+  toggleCameraVibrate() {
+    this.vibrateCamera = !this.vibrateCamera
+    if (this.vibrateCamera) this.playHaptic("camera")
+  },
+
+  toggleLightVibrate() {
+    this.vibrateTrafficLight = !this.vibrateTrafficLight
+    if (this.vibrateTrafficLight) this.playHaptic("traffic_light")
+  },
+
+  toggleEcoDimmer() {
+    this.ecoDimmer = !this.ecoDimmer
+    this.applySmartBrightness()
+  },
+
+  toggleBandGnss() {
+    this.useBandGnssBackup = !this.useBandGnssBackup
+    if (this.useBandGnssBackup) this.startBandGnss()
+    else this.stopBandGnss()
+  },
+
+  startLocalPreview() {
+    this.viewState = "navigating"
+    this.roadName = "Đ. Võ Văn Kiệt -> Nguyễn Huệ"
+    this.turnIcon = "/common/v2icons/turn_right.png"
+    this.turnDistanceText = "220 m"
+    this.currentSpeed = 46
+    this.speedLimit = 50
+    this.camDist = 260
+    this.camDistText = "260 m"
+    this.etaText = "17:05"
+    this.remainDistanceText = "3.1 km"
+    this.loadingSceneText = "Chế độ xem thử trên cổ tay"
+
+    const self = this
+    let angle = 0
+    let dist = 240
+    if (this._localPreviewTimer) clearInterval(this._localPreviewTimer)
+    this._localPreviewTimer = setInterval(function () {
+      if (self._destroyed || self.viewState !== "navigating") return
+      angle = (angle + 10) % 360
+      dist = dist > 25 ? dist - 15 : 240
+      self.turnDistMeters = dist
+      self.turnDistanceText = formatDistanceText(dist)
+      self.imminentTurn = dist <= 65
+      self.camDist = dist > 80 ? dist + 30 : 0
+      self.camDistText = formatDistanceText(self.camDist)
+      self.lightDist = dist <= 130 ? dist : 0
+      self.lightDistText = formatDistanceText(self.lightDist)
+      self._motion.applyPose(0, 0, angle, 46, 0.85, Date.now())
+    }, 600)
+  }
+}
+</script>
+
+<style>
+.screen {
+  width: 336px;
+  height: 480px;
+  background-color: #000000;
+  flex-direction: column;
+}
+
+.idle-screen {
+  width: 336px;
+  height: 480px;
+  background-color: #000000;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.idle-logo {
+  width: 78px;
+  height: 78px;
+  margin-bottom: 10px;
+}
+
+.idle-title {
+  font-size: 25px;
+  font-weight: bold;
+  color: #ffffff;
+  margin-bottom: 4px;
+}
+
+.idle-sub {
+  font-size: 14px;
+  color: #10f5a0;
+  margin-bottom: 14px;
+}
+
+.status-pill {
+  flex-direction: row;
+  align-items: center;
+  background-color: #0b1524;
+  border-radius: 18px;
+  padding-left: 14px;
+  padding-right: 14px;
+  padding-top: 7px;
+  padding-bottom: 7px;
+  margin-bottom: 10px;
+}
+
+.dot-ok {
+  width: 10px;
+  height: 10px;
+  border-radius: 5px;
+  background-color: #10f5a0;
+  margin-right: 8px;
+}
+
+.dot-wait {
+  width: 10px;
+  height: 10px;
+  border-radius: 5px;
+  background-color: #ffb830;
+  margin-right: 8px;
+}
+
+.status-text {
+  font-size: 15px;
+  color: #ffffff;
+}
+
+.idle-hint {
+  font-size: 13px;
+  color: #7c93b0;
+  text-align: center;
+  margin-bottom: 18px;
+}
+
+.idle-actions {
+  flex-direction: row;
+  justify-content: space-between;
+  width: 300px;
+}
+
+.demo-btn {
+  width: 134px;
+  height: 44px;
+  border-radius: 22px;
+  background-color: #0f2944;
+  align-items: center;
+  justify-content: center;
+}
+
+.demo-btn-text {
+  font-size: 15px;
+  font-weight: bold;
+  color: #00e5ff;
+}
+
+.cfg-btn {
+  width: 156px;
+  height: 44px;
+  border-radius: 22px;
+  background-color: #121d2e;
+  border-width: 1px;
+  border-color: #263d5c;
+  align-items: center;
+  justify-content: center;
+}
+
+.cfg-btn-text {
+  font-size: 14px;
+  font-weight: bold;
+  color: #d6e4f7;
+}
+
+/* On-Wrist Quick Settings Drawer */
+.settings-screen {
+  width: 336px;
+  height: 480px;
+  background-color: #000000;
+  flex-direction: column;
+  padding-left: 14px;
+  padding-right: 14px;
+  padding-top: 16px;
+}
+
+.settings-header {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.settings-title {
+  font-size: 20px;
+  font-weight: bold;
+  color: #00e5ff;
+}
+
+.close-btn {
+  height: 36px;
+  padding-left: 14px;
+  padding-right: 14px;
+  border-radius: 18px;
+  background-color: #132842;
+  align-items: center;
+  justify-content: center;
+}
+
+.close-btn-text {
+  font-size: 14px;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.setting-row {
+  width: 308px;
+  height: 68px;
+  background-color: #08111e;
+  border-radius: 16px;
+  border-width: 1px;
+  border-color: #15253b;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 14px;
+  padding-right: 14px;
+  margin-bottom: 10px;
+}
+
+.setting-label {
+  font-size: 15px;
+  color: #e4eefc;
+  width: 206px;
+}
+
+.val-on {
+  font-size: 14px;
+  font-weight: bold;
+  color: #10f5a0;
+}
+
+.val-off {
+  font-size: 14px;
+  font-weight: bold;
+  color: #6b7f99;
+}
+
+.val-warn {
+  font-size: 14px;
+  font-weight: bold;
+  color: #ffb830;
+}
+
+/* Active True-Black AMOLED Navigation */
+.nav-screen {
+  width: 336px;
+  height: 480px;
+  background-color: #000000;
+  flex-direction: column;
+}
+
+.top-hud {
+  width: 336px;
+  height: 96px;
+  background-color: #040912;
+  flex-direction: row;
+  align-items: center;
+  padding-left: 12px;
+  padding-right: 12px;
+  padding-top: 8px;
+  padding-bottom: 6px;
+  border-bottom-width: 1px;
+  border-bottom-color: #14243a;
+}
+
+.top-hud-imminent {
+  width: 336px;
+  height: 96px;
+  background-color: #062b1d;
+  flex-direction: row;
+  align-items: center;
+  padding-left: 12px;
+  padding-right: 12px;
+  padding-top: 8px;
+  padding-bottom: 6px;
+  border-bottom-width: 2px;
+  border-bottom-color: #10f5a0;
+}
+
+.turn-icon-wrap {
+  width: 58px;
+  height: 58px;
+  border-radius: 16px;
+  background-color: #0d1c30;
+  align-items: center;
+  justify-content: center;
+  margin-right: 10px;
+}
+
+.turn-icon {
+  width: 46px;
+  height: 46px;
+}
+
+.turn-info {
+  width: 244px;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.turn-dist-row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.turn-dist {
+  font-size: 30px;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.limit-badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 19px;
+  background-color: #ffffff;
+  border-width: 4px;
+  border-color: #ff2d55;
+  align-items: center;
+  justify-content: center;
+}
+
+.limit-text {
+  font-size: 15px;
+  font-weight: bold;
+  color: #000000;
+}
+
+.turn-road {
+  font-size: 17px;
+  color: #b8cde8;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.map-viewport {
+  width: 336px;
+  height: 324px;
+  background-color: #000000;
+  overflow: hidden;
+}
+
+.map-placeholder {
+  width: 336px;
+  height: 324px;
+  background-color: #000000;
+  align-items: center;
+  justify-content: center;
+}
+
+.grid-h1 {
+  position: absolute;
+  top: 108px;
+  left: 0px;
+  width: 336px;
+  height: 1px;
+  background-color: #0c1726;
+}
+
+.grid-h2 {
+  position: absolute;
+  top: 216px;
+  left: 0px;
+  width: 336px;
+  height: 1px;
+  background-color: #0c1726;
+}
+
+.grid-v1 {
+  position: absolute;
+  top: 0px;
+  left: 112px;
+  width: 1px;
+  height: 324px;
+  background-color: #0c1726;
+}
+
+.grid-v2 {
+  position: absolute;
+  top: 0px;
+  left: 224px;
+  width: 1px;
+  height: 324px;
+  background-color: #0c1726;
+}
+
+.loading-map-text {
+  font-size: 15px;
+  color: #556e8c;
+  margin-top: 90px;
+}
+
+.rider-puck {
+  position: absolute;
+  left: 140px;
+  top: 168px;
+  width: 56px;
+  height: 56px;
+}
+
+/* Smart Hazard Overlay Pills */
+.cam-alert-pill {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  height: 36px;
+  flex-direction: row;
+  align-items: center;
+  background-color: #361603;
+  border-width: 2px;
+  border-color: #ffb830;
+  border-radius: 18px;
+  padding-left: 8px;
+  padding-right: 12px;
+}
+
+.cam-alert-pill-inline {
+  height: 36px;
+  flex-direction: row;
+  align-items: center;
+  background-color: #361603;
+  border-width: 2px;
+  border-color: #ffb830;
+  border-radius: 18px;
+  padding-left: 8px;
+  padding-right: 12px;
+  margin-bottom: 10px;
+}
+
+.hazard-icon {
+  width: 24px;
+  height: 24px;
+  margin-right: 6px;
+}
+
+.cam-alert-text {
+  font-size: 14px;
+  font-weight: bold;
+  color: #ffd466;
+}
+
+.light-alert-pill {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  height: 36px;
+  flex-direction: row;
+  align-items: center;
+  background-color: #0c1f36;
+  border-width: 1px;
+  border-color: #10f5a0;
+  border-radius: 18px;
+  padding-left: 8px;
+  padding-right: 12px;
+}
+
+.light-alert-text {
+  font-size: 14px;
+  font-weight: bold;
+  color: #98f7d2;
+}
+
+.speed-alert-pill {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  height: 34px;
+  background-color: #450a17;
+  border-width: 2px;
+  border-color: #ff3b5c;
+  border-radius: 17px;
+  padding-left: 11px;
+  padding-right: 11px;
+  align-items: center;
+  justify-content: center;
+}
+
+.speed-alert-text {
+  font-size: 13px;
+  font-weight: bold;
+  color: #ff8da1;
+}
+
+.toast-pill {
+  position: absolute;
+  left: 48px;
+  top: 50px;
+  width: 240px;
+  height: 34px;
+  background-color: #0d253f;
+  border-radius: 17px;
+  border-width: 1px;
+  border-color: #00e5ff;
+  align-items: center;
+  justify-content: center;
+}
+
+.toast-text {
+  font-size: 13px;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.orient-btn {
+  position: absolute;
+  right: 8px;
+  top: 8px;
+  height: 34px;
+  border-radius: 17px;
+  background-color: #0b1829;
+  border-width: 1px;
+  border-color: #213d61;
+  padding-left: 11px;
+  padding-right: 11px;
+  align-items: center;
+  justify-content: center;
+}
+
+.orient-text {
+  font-size: 13px;
+  font-weight: bold;
+  color: #00e5ff;
+}
+
+.pin-cam-btn {
+  position: absolute;
+  left: 8px;
+  top: 270px;
+  height: 44px;
+  border-radius: 22px;
+  background-color: #161408;
+  border-width: 1px;
+  border-color: #6b4e12;
+  padding-left: 10px;
+  padding-right: 12px;
+  flex-direction: row;
+  align-items: center;
+}
+
+.pin-cam-icon {
+  width: 22px;
+  height: 22px;
+  margin-right: 4px;
+}
+
+.pin-cam-text {
+  font-size: 13px;
+  font-weight: bold;
+  color: #ffb830;
+}
+
+.zoom-col {
+  position: absolute;
+  right: 8px;
+  top: 218px;
+  flex-direction: column;
+}
+
+.zoom-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 22px;
+  background-color: #0b1829;
+  border-width: 1px;
+  border-color: #213d61;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 8px;
+}
+
+.zoom-text {
+  font-size: 24px;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.giant-hud {
+  width: 336px;
+  height: 324px;
+  background-color: #000000;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+}
+
+.giant-plate {
+  width: 124px;
+  height: 124px;
+  border-radius: 62px;
+  background-color: #0c1b2e;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 10px;
+}
+
+.giant-plate-imminent {
+  width: 124px;
+  height: 124px;
+  border-radius: 62px;
+  background-color: #073b27;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 10px;
+}
+
+.giant-icon {
+  width: 86px;
+  height: 86px;
+}
+
+.giant-dist {
+  font-size: 44px;
+  font-weight: bold;
+  color: #ffffff;
+  margin-bottom: 4px;
+}
+
+.giant-road {
+  font-size: 19px;
+  color: #00e5ff;
+  lines: 1;
+  text-overflow: ellipsis;
+  margin-bottom: 10px;
+}
+
+.giant-hint {
+  font-size: 13px;
+  color: #5c7391;
+}
+
+.bottom-bar {
+  width: 336px;
+  height: 60px;
+  background-color: #000000;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 14px;
+  padding-right: 12px;
+  border-top-width: 1px;
+  border-top-color: #14243a;
+}
+
+.speed-box {
+  flex-direction: row;
+  align-items: flex-end;
+}
+
+.speed-val {
+  font-size: 28px;
+  font-weight: bold;
+  color: #10f5a0;
+  margin-right: 4px;
+}
+
+.speed-val-warn {
+  font-size: 28px;
+  font-weight: bold;
+  color: #ff3b5c;
+  margin-right: 4px;
+}
+
+.speed-unit {
+  font-size: 13px;
+  color: #7c93b0;
+  margin-bottom: 4px;
+}
+
+.trip-meta {
+  flex-direction: column;
+  align-items: center;
+}
+
+.eta-text {
+  font-size: 18px;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.remain-text {
+  font-size: 13px;
+  color: #7c93b0;
+}
+
+.gear-hit {
+  width: 54px;
+  height: 44px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.ble-dot-on {
+  width: 8px;
+  height: 8px;
+  border-radius: 4px;
+  background-color: #00e5ff;
+  margin-right: 8px;
+}
+
+.ble-dot-off {
+  width: 8px;
+  height: 8px;
+  border-radius: 4px;
+  background-color: #ff9f0a;
+  margin-right: 8px;
+}
+
+.gear-icon {
+  width: 24px;
+  height: 24px;
+}
+</style>

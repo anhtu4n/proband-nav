@@ -1,0 +1,9 @@
+node_modules/
+band-app/sign/debug/private.pem
+band-app/sign/release/private.pem
+ios/build/
+ios/Payload/
+ios/*.xcodeproj
+ios/*.ipa
+.DS_Store
+*.env

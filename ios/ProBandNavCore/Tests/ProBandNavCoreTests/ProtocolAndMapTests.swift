@@ -1,4 +1,7 @@
 import XCTest
+#if canImport(ImageIO)
+import ImageIO
+#endif
 @testable import ProBandNavCore
 
 final class ProtocolAndMapTests: XCTestCase {
@@ -70,6 +73,16 @@ final class ProtocolAndMapTests: XCTestCase {
         XCTAssertLessThan(scene.pngData.count, 12_288)
         XCTAssertEqual(scene.pngData[24], 4)
         XCTAssertEqual(scene.pngData[25], 3)
+        #if canImport(ImageIO)
+        let src = CGImageSourceCreateWithData(scene.pngData as CFData, nil)
+        XCTAssertNotNil(src)
+        if let src {
+            let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil)
+            XCTAssertNotNil(decoded)
+            XCTAssertEqual(decoded?.width, 480)
+            XCTAssertEqual(decoded?.height, 480)
+        }
+        #endif
     }
 
     func testOverpassParserExtractsSpeedLimitsTrafficLightsAndCameras() {

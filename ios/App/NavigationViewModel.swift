@@ -71,7 +71,10 @@ public final class NavigationViewModel: NSObject, ObservableObject {
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.distanceFilter = 4
-        locationManager.allowsBackgroundLocationUpdates = true
+        if let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String],
+           modes.contains("location") {
+            locationManager.allowsBackgroundLocationUpdates = true
+        }
         locationManager.pausesLocationUpdatesAutomatically = false
 
         bandSession.onBandZoomCommand = { [weak self] newZoom in

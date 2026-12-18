@@ -39,8 +39,11 @@ jobs:
           fi
 
   build-ios-ipa:
-    runs-on: macos-latest
-    needs: publish-band-rpk
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-26-intel, macos-latest]
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,28 +55,39 @@ jobs:
       - name: Generate Xcode project & compile unsigned iOS IPA
         working-directory: ios
         run: |
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          set -euo pipefail
+          if command -v xcodegen >/dev/null 2>&1; then
+            XCODEGEN_BIN="$(command -v xcodegen)"
+          else
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o /tmp/xcodegen.zip
+            unzip -qo /tmp/xcodegen.zip -d /tmp
+            chmod +x /tmp/xcodegen/bin/xcodegen
+            XCODEGEN_BIN="/tmp/xcodegen/bin/xcodegen"
           fi
-          xcodegen generate
+          "$XCODEGEN_BIN" generate
           xcodebuild \
             -project ProBandNav.xcodeproj \
             -scheme ProBandNav \
             -configuration Release \
             -sdk iphoneos \
+            -destination "generic/platform=iOS" \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
             build
+          rm -rf Payload ProBandNav-v2.0-unsigned.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/ProBandNav.app Payload/
+          test -f Payload/ProBandNav.app/com.probandnav.map.rpk
           zip -qry ProBandNav-v2.0-unsigned.ipa Payload
+          ls -lh ProBandNav-v2.0-unsigned.ipa
 
       - name: Upload Actions Artifacts (IPA + Band 9 Pro RPK)
         uses: actions/upload-artifact@v4
         with:
-          name: ProBandNav-v2.0-iOS-and-Band9Pro
+          name: ProBandNav-v2.0-${{ matrix.runner }}
           path: |
             ios/ProBandNav-v2.0-unsigned.ipa
             band-app/dist/com.probandnav.map.release.2.0.0.rpk
@@ -82,4 +96,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "v2.0.0" ios/ProBandNav-v2.0-unsigned.ipa --clobber
+          TAG="v2.0.0"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              ios/ProBandNav-v2.0-unsigned.ipa \
+              band-app/dist/com.probandnav.map.release.2.0.0.rpk \
+              --title "ProBandNav v2.0.0 (iPhone IPA + Xiaomi Band 9 Pro / 10 Pro / 11 Pro RPK)" \
+              --notes "Bản phát hành tự động ProBandNav v2.0: Bản đồ đường phố thực OpenStreetMap \$0, Cảnh báo Phạt nguội / Cột đèn giao thông / Tốc độ, Rung đa nhịp tùy chỉnh & Chế độ Luôn sáng True-Black AMOLED mát máy cho Xiaomi Band 9 Pro trở lên. Tải ProBandNav-v2.0-unsigned.ipa và cài vào iPhone bằng Sideloadly hoặc AltStore."
+          else
+            gh release upload "$TAG" ios/ProBandNav-v2.0-unsigned.ipa --clobber
+          fi

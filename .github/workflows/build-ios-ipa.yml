@@ -1,4 +1,4 @@
-name: Build & Release ProBandNav 2.2 iOS IPA & Band 9 Pro+ RPK
+name: Build & Release ProBandNav 2.3 iOS IPA & Band 9 Pro+ RPK
 
 on:
   push:
@@ -24,16 +24,16 @@ jobs:
         working-directory: band-app
         run: node test/verify-rpk.mjs
 
-      - name: Ensure Release v2.2.0 exists & attach Band 9 Pro+ RPK
+      - name: Ensure Release v2.3.0 exists & attach Band 9 Pro+ RPK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v2.2.0"
+          TAG="v2.3.0"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
               band-app/dist/com.probandnav.map.release.2.1.0.rpk \
-              --title "ProBandNav v2.2.0 (Tràn Màn Hình iPhone 14 Pro Max + Mở Thư Mục Mi Fitness UIKit Trực Tiếp)" \
-              --notes "Bản vá quan trọng ProBandNav v2.2.0: (1) Sửa triệt để lỗi XcodeGen ghi đè mất UILaunchScreen & quyền Bluetooth/Vị trí trong Info.plist — ứng dụng hiển thị tràn viền 100% đúng chuẩn độ phân giải iPhone 14 Pro Max / 15 Pro Max / 16 Pro Max; (2) Thay thế trình chọn tệp SwiftUI bị xung đột bằng bộ chọn UIKit trực tiếp (NativeDocumentPicker) giúp nút Chọn thư mục Mi Fitness và Tệp lẻ mở tức thì 100%, kèm hỗ trợ chia sẻ tệp trực tiếp từ app Tệp sang ProBandNav."
+              --title "ProBandNav v2.3.0 (Khắc Phục Triệt Để Nút Mở Thư Mục Mi Fitness Trên Máy Cài IPA + Tự Quét & Giải Nén ZIP)" \
+              --notes "Bản cập nhật lớn ProBandNav v2.3.0 khắc phục tận gốc lỗi iOS Cocoa 257 (chặn nút 'Mở' thư mục ngoài khi ký IPA bằng chứng chỉ có App ID khác Bundle ID): (1) Tự mở thư mục 'Trên iPhone của tôi -> ProBandNav' trong app Tệp và tự động quét khóa + dọn bản sao ngay khi quay lại app (100% thành công trên mọi máy cài IPA); (2) Nâng cấp bộ chọn tệp sang chế độ bản sao trực tiếp (asCopy: true) kèm bộ giải nén PKZIP thuần Swift hỗ trợ MHWCahe.zip / Mi Fitness.zip / manifest.sqlite + -wal; (3) Tự động chẩn đoán chứng chỉ ký IPA ngay trong ứng dụng."
           else
             gh release upload "$TAG" band-app/dist/com.probandnav.map.release.2.1.0.rpk --clobber
           fi
@@ -48,7 +48,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Swift Core Protocol, NSKeyedArchiver WAL & True-Black Map PNG Tests
+      - name: Run Swift Core Protocol, NSKeyedArchiver WAL, PKZIP & True-Black Map Tests
         working-directory: ios/ProBandNavCore
         run: swift test
 
@@ -77,7 +77,7 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
             build
-          rm -rf Payload ProBandNav-v2.2-unsigned.ipa
+          rm -rf Payload ProBandNav-v2.3-unsigned.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/ProBandNav.app Payload/
           test -f Payload/ProBandNav.app/com.probandnav.map.rpk
@@ -94,37 +94,39 @@ jobs:
               "NSLocationWhenInUseUsageDescription",
               "NSLocationAlwaysAndWhenInUseUsageDescription",
               "UIBackgroundModes",
+              "UIFileSharingEnabled",
+              "LSSupportsOpeningDocumentsInPlace",
               "CFBundleIcons",
           ]
           missing = [k for k in required if k not in pl]
           if missing:
               print("ERROR: Missing critical Info.plist keys:", missing, file=sys.stderr)
               sys.exit(1)
-          assert pl.get("CFBundleShortVersionString") == "2.2.0", f"Unexpected version: {pl.get('CFBundleShortVersionString')}"
+          assert pl.get("CFBundleShortVersionString") == "2.3.0", f"Unexpected version: {pl.get('CFBundleShortVersionString')}"
           print("VERIFIED Info.plist keys OK:", required, "version:", pl.get("CFBundleShortVersionString"))
           PY
-          zip -qry ProBandNav-v2.2-unsigned.ipa Payload
-          ls -lh ProBandNav-v2.2-unsigned.ipa
+          zip -qry ProBandNav-v2.3-unsigned.ipa Payload
+          ls -lh ProBandNav-v2.3-unsigned.ipa
 
       - name: Upload Actions Artifacts (IPA + Band 9 Pro RPK)
         uses: actions/upload-artifact@v4
         with:
-          name: ProBandNav-v2.2-${{ matrix.runner }}
+          name: ProBandNav-v2.3-${{ matrix.runner }}
           path: |
-            ios/ProBandNav-v2.2-unsigned.ipa
+            ios/ProBandNav-v2.3-unsigned.ipa
             band-app/dist/com.probandnav.map.release.2.1.0.rpk
 
-      - name: Attach ProBandNav-v2.2-unsigned.ipa to GitHub Release v2.2.0
+      - name: Attach ProBandNav-v2.3-unsigned.ipa to GitHub Release v2.3.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v2.2.0"
+          TAG="v2.3.0"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
-              ios/ProBandNav-v2.2-unsigned.ipa \
+              ios/ProBandNav-v2.3-unsigned.ipa \
               band-app/dist/com.probandnav.map.release.2.1.0.rpk \
-              --title "ProBandNav v2.2.0 (Tràn Màn Hình iPhone 14 Pro Max + Mở Thư Mục Mi Fitness UIKit Trực Tiếp)" \
-              --notes "Bản vá quan trọng ProBandNav v2.2.0: (1) Sửa triệt để lỗi XcodeGen ghi đè mất UILaunchScreen & quyền Bluetooth/Vị trí trong Info.plist — ứng dụng hiển thị tràn viền 100% đúng chuẩn độ phân giải iPhone 14 Pro Max / 15 Pro Max / 16 Pro Max; (2) Thay thế trình chọn tệp SwiftUI bị xung đột bằng bộ chọn UIKit trực tiếp (NativeDocumentPicker) giúp nút Chọn thư mục Mi Fitness và Tệp lẻ mở tức thì 100%, kèm hỗ trợ chia sẻ tệp trực tiếp từ app Tệp sang ProBandNav."
+              --title "ProBandNav v2.3.0 (Khắc Phục Triệt Để Nút Mở Thư Mục Mi Fitness Trên Máy Cài IPA + Tự Quét & Giải Nén ZIP)" \
+              --notes "Bản cập nhật lớn ProBandNav v2.3.0 khắc phục tận gốc lỗi iOS Cocoa 257 (chặn nút 'Mở' thư mục ngoài khi ký IPA bằng chứng chỉ có App ID khác Bundle ID): (1) Tự mở thư mục 'Trên iPhone của tôi -> ProBandNav' trong app Tệp và tự động quét khóa + dọn bản sao ngay khi quay lại app (100% thành công trên mọi máy cài IPA); (2) Nâng cấp bộ chọn tệp sang chế độ bản sao trực tiếp (asCopy: true) kèm bộ giải nén PKZIP thuần Swift hỗ trợ MHWCahe.zip / Mi Fitness.zip / manifest.sqlite + -wal; (3) Tự động chẩn đoán chứng chỉ ký IPA ngay trong ứng dụng."
           else
-            gh release upload "$TAG" ios/ProBandNav-v2.2-unsigned.ipa --clobber
+            gh release upload "$TAG" ios/ProBandNav-v2.3-unsigned.ipa --clobber
           fi

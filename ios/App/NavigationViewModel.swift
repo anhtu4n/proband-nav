@@ -20,6 +20,9 @@ public final class NavigationViewModel: NSObject, ObservableObject {
     @Published public var discoveredKeys: [MiFitnessKeyExtractor.DiscoveredBandKey] = []
     @Published public var keyImportFeedback: String = ""
     @Published public var keyImportSucceeded: Bool? = nil
+    @Published public var isImportingKeys: Bool = false
+    @Published public private(set) var provisioningHealth: MiFitnessKeyExtractor.ProvisioningHealth
+    @Published public private(set) var dropFolderItemCount: Int = 0
     @Published public var vehicleProfile: FreeOSRMRoutingService.VehicleProfile = .motorbike
     @Published public var riderSettings = RiderSmartSettings() {
         didSet {
@@ -65,7 +68,11 @@ public final class NavigationViewModel: NSObject, ObservableObject {
     private static let settingsDefaultsKey = "com.probandnav.ios.rider_settings_v2"
 
     public override init() {
+        self.provisioningHealth = MiFitnessKeyExtractor.inspectSideloadProvisioning()
         super.init()
+        _ = MiFitnessKeyExtractor.ensureDropFolderVisibleInFilesApp()
+        self.dropFolderItemCount = MiFitnessKeyExtractor.countUserItemsInDropFolder()
+
         let storedCandidates = MiFitnessKeyExtractor.loadCandidateKeysFromKeychain()
         self.candidateHexKeys = storedCandidates
         self.authKeyInput = storedCandidates.first ?? (MiFitnessKeyExtractor.loadKeyFromKeychain() ?? "")
@@ -137,11 +144,135 @@ public final class NavigationViewModel: NSObject, ObservableObject {
 
     // MARK: - AuthKey & BLE Setup
 
+    public func openAppleFilesApp() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        let docsURL = MiFitnessKeyExtractor.ensureDropFolderVisibleInFilesApp()
+        let targetURL: URL?
+        if let docsPath = docsURL?.path,
+           let encoded = docsPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+           let direct = URL(string: "shareddocuments://\(encoded)") {
+            targetURL = direct
+        } else {
+            targetURL = URL(string: "shareddocuments://")
+        }
+        if let url = targetURL {
+            UIApplication.shared.open(url) { ok in
+                if !ok, let fallback = URL(string: "shareddocuments://") {
+                    UIApplication.shared.open(fallback)
+                }
+            }
+        }
+    }
+
+    /// Scans `Trên iPhone của tôi → ProBandNav` (app's own `Documents/` container).
+    /// Because this folder lives inside ProBandNav's sandbox, it NEVER triggers iOS `fileproviderd`
+    /// `Cocoa 257` bookmark failures regardless of sideload certificate or Bundle ID.
+    public func scanProBandNavDropFolder(silentIfEmpty: Bool = false) {
+        _ = MiFitnessKeyExtractor.ensureDropFolderVisibleInFilesApp()
+        let itemCount = MiFitnessKeyExtractor.countUserItemsInDropFolder()
+        self.dropFolderItemCount = itemCount
+
+        if itemCount == 0 {
+            if !silentIfEmpty {
+                self.keyImportSucceeded = false
+                self.keyImportFeedback = "Thư mục 'ProBandNav' đang trống. Hãy bấm 'Mở ứng dụng Tệp', vào Trên iPhone của tôi → Mi Fitness → Sao chép 'MHWCahe' rồi Dán vào thư mục 'ProBandNav', sau đó quay lại đây!"
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            }
+            return
+        }
+
+        guard let docsURL = MiFitnessKeyExtractor.appDocumentsDirectory() else { return }
+        if isImportingKeys { return }
+        isImportingKeys = true
+        keyImportFeedback = "Đang tự động đọc khóa từ thư mục ProBandNav..."
+
+        Task {
+            let report = await Task.detached(priority: .userInitiated) {
+                let res = MiFitnessKeyExtractor.extractKeysWithReport(from: docsURL)
+                if !res.keys.isEmpty {
+                    MiFitnessKeyExtractor.cleanupImportedItemsInDropFolder()
+                }
+                return res
+            }.value
+
+            self.isImportingKeys = false
+            self.dropFolderItemCount = MiFitnessKeyExtractor.countUserItemsInDropFolder()
+            self.applyExtractionReport(report, cleanedDropFolder: !report.keys.isEmpty)
+        }
+    }
+
+    public func importKeysFromPickedURLs(_ urls: [URL], isTemporaryCopy: Bool) {
+        guard !urls.isEmpty else { return }
+        isImportingKeys = true
+        keyImportFeedback = "Đang đọc khóa bảo mật từ \(urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) tệp đã chọn")..."
+
+        // For `asCopy: true` URLs, copy immediately before `didPickDocumentsAt` returns so iOS cannot purge Inbox temp copies.
+        var stagedDirToClean: URL? = nil
+        var workURLs = urls
+        var heldScopes: [URL] = []
+
+        if isTemporaryCopy {
+            let fm = FileManager.default
+            let stage = fm.temporaryDirectory.appendingPathComponent("pbn-stage-\(UUID().uuidString)", isDirectory: true)
+            if (try? fm.createDirectory(at: stage, withIntermediateDirectories: true)) != nil {
+                var copied: [URL] = []
+                for u in urls {
+                    let scoped = u.startAccessingSecurityScopedResource()
+                    defer { if scoped { u.stopAccessingSecurityScopedResource() } }
+                    let dst = stage.appendingPathComponent(u.lastPathComponent)
+                    try? fm.removeItem(at: dst)
+                    if (try? fm.copyItem(at: u, to: dst)) != nil {
+                        copied.append(dst)
+                    } else if let raw = try? Data(contentsOf: u), (try? raw.write(to: dst, options: .atomic)) != nil {
+                        copied.append(dst)
+                    }
+                }
+                if !copied.isEmpty {
+                    workURLs = copied
+                    stagedDirToClean = stage
+                } else {
+                    try? fm.removeItem(at: stage)
+                }
+            }
+        } else {
+            for u in urls where u.startAccessingSecurityScopedResource() {
+                heldScopes.append(u)
+            }
+        }
+
+        let finalStage = stagedDirToClean
+        let finalURLs = workURLs
+        let finalScopes = heldScopes
+
+        Task {
+            let report = await Task.detached(priority: .userInitiated) {
+                defer {
+                    for s in finalScopes { s.stopAccessingSecurityScopedResource() }
+                    if let stage = finalStage {
+                        try? FileManager.default.removeItem(at: stage)
+                    }
+                }
+                return MiFitnessKeyExtractor.extractKeysWithReport(fromMultiple: finalURLs)
+            }.value
+
+            self.isImportingKeys = false
+            self.applyExtractionReport(report, cleanedDropFolder: false)
+        }
+    }
+
     @discardableResult
     public func importKeysFromMiFitnessFolder(_ folderURL: URL) -> [MiFitnessKeyExtractor.DiscoveredBandKey] {
-        let report = MiFitnessKeyExtractor.extractKeysWithReport(from: folderURL)
+        importKeysFromPickedURLs([folderURL], isTemporaryCopy: false)
+        return self.discoveredKeys
+    }
+
+    private func applyExtractionReport(_ report: MiFitnessKeyExtractor.KeyExtractionReport, cleanedDropFolder: Bool) {
         self.discoveredKeys = report.keys
-        self.keyImportFeedback = report.diagnosticMessage
+        if cleanedDropFolder && !report.keys.isEmpty {
+            self.keyImportFeedback = report.diagnosticMessage + " (Đã tự dọn bản sao tạm để tiết kiệm bộ nhớ.)"
+        } else {
+            self.keyImportFeedback = report.diagnosticMessage
+        }
         self.keyImportSucceeded = !report.keys.isEmpty
 
         let feedbackGen = UINotificationFeedbackGenerator()
@@ -154,12 +285,11 @@ public final class NavigationViewModel: NSObject, ObservableObject {
         } else {
             feedbackGen.notificationOccurred(.warning)
         }
-        return report.keys
     }
 
     public func handleFileImporterFailure(_ error: Error) {
         self.keyImportSucceeded = false
-        self.keyImportFeedback = "Không thể mở thư mục đã chọn (\(error.localizedDescription)). Vui lòng bấm lại và chọn: Trên iPhone của tôi → Mi Fitness → Mở."
+        self.keyImportFeedback = "Không thể mở mục đã chọn (\(error.localizedDescription)). Hãy dùng Cách 1 (Chép MHWCahe dán vào thư mục ProBandNav) hoặc Cách 2 (Chọn tệp .zip / manifest.sqlite)."
         UINotificationFeedbackGenerator().notificationOccurred(.error)
     }
 

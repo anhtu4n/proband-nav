@@ -192,4 +192,105 @@ final class ProtocolAndMapTests: XCTestCase {
         XCTAssertEqual(report.keys.first?.isProBand, true)
         XCTAssertEqual(report.keys.first?.macSuffix, "9A:BC")
     }
+
+    func testMiFitnessZipArchiveAndMultiFileWALExtraction() throws {
+        #if os(macOS)
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent("MiFitnessZipTest-\(UUID().uuidString)", isDirectory: true)
+        let regDir = sandbox
+            .appendingPathComponent("MHWCahe", isDirectory: true)
+            .appendingPathComponent("987654321", isDirectory: true)
+            .appendingPathComponent("VirtualDevice_registerList", isDirectory: true)
+        try fm.createDirectory(at: regDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: sandbox) }
+
+        let expectedHex = "11223344556677889900aabbccddeeff"
+        let deviceList: [[String: Any]] = [
+            [
+                "name": "Xiaomi Smart Band 9 Pro",
+                "model": "miwear.watch.n65",
+                "mac": "AA:BB:CC:DD:EE:FF",
+                "encryptKey": expectedHex
+            ]
+        ]
+        let archivedBplist = try NSKeyedArchiver.archivedData(
+            withRootObject: deviceList,
+            requiringSecureCoding: false
+        )
+
+        let dbURL = regDir.appendingPathComponent("manifest.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "PRAGMA journal_mode=WAL;", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(
+            sqlite3_exec(
+                db,
+                "CREATE TABLE manifest (key TEXT PRIMARY KEY, filename TEXT, size INTEGER, inline_data BLOB);",
+                nil, nil, nil
+            ),
+            SQLITE_OK
+        )
+        var stmt: OpaquePointer?
+        XCTAssertEqual(
+            sqlite3_prepare_v2(db, "INSERT INTO manifest (key, filename, size, inline_data) VALUES ('registerList_sg', NULL, ?, ?);", -1, &stmt, nil),
+            SQLITE_OK
+        )
+        sqlite3_bind_int(stmt, 1, Int32(archivedBplist.count))
+        _ = archivedBplist.withUnsafeBytes { ptr in
+            sqlite3_bind_blob(stmt, 2, ptr.baseAddress, Int32(archivedBplist.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+        sqlite3_finalize(stmt)
+
+        // Test 1: Multi-file staging (`asCopy: true` picking manifest.sqlite + manifest.sqlite-wal + -shm)
+        let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+        let shmURL = URL(fileURLWithPath: dbURL.path + "-shm")
+        var multiInputs = [dbURL]
+        if fm.fileExists(atPath: walURL.path) { multiInputs.append(walURL) }
+        if fm.fileExists(atPath: shmURL.path) { multiInputs.append(shmURL) }
+
+        let multiReport = MiFitnessKeyExtractor.extractKeysWithReport(fromMultiple: multiInputs)
+        XCTAssertEqual(multiReport.keys.first?.hexKey, expectedHex)
+
+        // Test 2: Genuine DEFLATE `.zip` archive (like Apple Files app -> Compress / Nén)
+        let zipURL = sandbox.appendingPathComponent("MHWCahe.zip")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        proc.currentDirectoryURL = sandbox
+        proc.arguments = ["-r", "-q", zipURL.path, "MHWCahe"]
+        try proc.run()
+        proc.waitUntilExit()
+        sqlite3_close(db)
+
+        XCTAssertEqual(proc.terminationStatus, 0)
+        let zipReport = MiFitnessKeyExtractor.extractKeysWithReport(from: zipURL)
+        XCTAssertEqual(zipReport.manifestsFoundCount, 1)
+        XCTAssertEqual(zipReport.keys.count, 1)
+        XCTAssertEqual(zipReport.keys.first?.hexKey, expectedHex)
+        XCTAssertEqual(zipReport.keys.first?.isProBand, true)
+        #endif
+    }
+
+    func testSideloadProvisioningHealthEvaluation() {
+        let wildcard = MiFitnessKeyExtractor.evaluateProvisioningHealth(
+            bundleId: "com.probandnav.ios",
+            fullApplicationIdentifier: "ABCDE12345.*"
+        )
+        XCTAssertFalse(wildcard.hasBundleIdMismatch)
+
+        let matchingFixed = MiFitnessKeyExtractor.evaluateProvisioningHealth(
+            bundleId: "com.probandnav.ios",
+            fullApplicationIdentifier: "ABCDE12345.com.probandnav.ios"
+        )
+        XCTAssertFalse(matchingFixed.hasBundleIdMismatch)
+
+        let mismatchedFixed = MiFitnessKeyExtractor.evaluateProvisioningHealth(
+            bundleId: "com.probandnav.ios",
+            fullApplicationIdentifier: "ABCDE12345.com.enterprise.fixedapp"
+        )
+        XCTAssertTrue(mismatchedFixed.hasBundleIdMismatch)
+        XCTAssertEqual(mismatchedFixed.profileAppId, "com.enterprise.fixedapp")
+        XCTAssertNotNil(mismatchedFixed.summaryNote)
+    }
 }
+

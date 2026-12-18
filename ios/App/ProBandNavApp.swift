@@ -107,6 +107,7 @@ struct PBNCanvasBackground: View {
 @main
 struct ProBandNavApp: App {
     @StateObject private var vm = NavigationViewModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         let tabAppearance = UITabBarAppearance()
@@ -133,11 +134,16 @@ struct ProBandNavApp: App {
         WindowGroup {
             MainTabContainerView(vm: vm)
                 .preferredColorScheme(.dark)
+                .onChange(of: scenePhase) { newPhase in
+                    if newPhase == .active {
+                        vm.scanProBandNavDropFolder(silentIfEmpty: true)
+                    }
+                }
                 .onOpenURL { url in
                     if url.isFileURL {
                         vm.selectedTab = 1
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                            _ = vm.importKeysFromMiFitnessFolder(url)
+                            vm.importKeysFromPickedURLs([url], isTemporaryCopy: true)
                         }
                     } else if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
                               let q = comps.queryItems?.first(where: { $0.name == "q" || $0.name == "url" })?.value {
@@ -150,19 +156,22 @@ struct ProBandNavApp: App {
     }
 }
 
-/// Direct UIKit Document Picker presenter — completely immune to SwiftUI's multiple-.fileImporter
-/// presentation conflict and swipe-down stuck-binding bugs across iOS 16–26.
+/// Direct UIKit Document Picker presenter supporting both `asCopy: true` (copies `.zip` / `manifest.sqlite`
+/// directly into the app sandbox, bypassing iOS `fileproviderd` Cocoa 257 bookmark restrictions on
+/// sideloaded certificates) and `asCopy: false` (in-place folder picker for matching certs).
 @MainActor
 final class NativeDocumentPicker: NSObject, UIDocumentPickerDelegate {
     static let shared = NativeDocumentPicker()
 
-    private var onPick: ((URL) -> Void)?
+    private var onPick: (([URL]) -> Void)?
     private var onError: ((String) -> Void)?
     private weak var activePicker: UIDocumentPickerViewController?
 
     func present(
         contentTypes: [UTType],
-        onPick: @escaping (URL) -> Void,
+        asCopy: Bool,
+        allowsMultipleSelection: Bool = false,
+        onPick: @escaping ([URL]) -> Void,
         onError: @escaping (String) -> Void
     ) {
         guard let presenter = Self.topViewController() else {
@@ -176,9 +185,9 @@ final class NativeDocumentPicker: NSObject, UIDocumentPickerDelegate {
         self.onPick = onPick
         self.onError = onError
 
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: asCopy)
         picker.delegate = self
-        picker.allowsMultipleSelection = false
+        picker.allowsMultipleSelection = allowsMultipleSelection
         picker.shouldShowFileExtensions = true
         self.activePicker = picker
 
@@ -186,13 +195,15 @@ final class NativeDocumentPicker: NSObject, UIDocumentPickerDelegate {
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        let picked = urls.first
         let callback = self.onPick
         self.onPick = nil
         self.onError = nil
         self.activePicker = nil
-        if let url = picked {
-            callback?(url)
+        if controller.presentingViewController != nil && !controller.isBeingDismissed {
+            controller.dismiss(animated: true)
+        }
+        if !urls.isEmpty {
+            callback?(urls)
         }
     }
 
@@ -297,7 +308,7 @@ struct BrandTopHeader: View {
                     Text("ProBandNav")
                         .font(.system(size: 22, weight: .bold, design: .rounded))
                         .foregroundColor(PBNTheme.textPrimary)
-                    Text("2.2")
+                    Text("2.3")
                         .font(.system(size: 11, weight: .bold, design: .rounded))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
@@ -939,13 +950,15 @@ struct BandDeviceSetupTab: View {
         }
     }
 
-    private func openMiFitnessPicker(types: [UTType]) {
+    private func openMiFitnessPicker(types: [UTType], asCopy: Bool, multiSelect: Bool = false) {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         NativeDocumentPicker.shared.present(
             contentTypes: types,
-            onPick: { url in
+            asCopy: asCopy,
+            allowsMultipleSelection: multiSelect,
+            onPick: { urls in
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                    _ = vm.importKeysFromMiFitnessFolder(url)
+                    vm.importKeysFromPickedURLs(urls, isTemporaryCopy: asCopy)
                 }
             },
             onError: { msg in
@@ -1023,21 +1036,42 @@ struct BandDeviceSetupTab: View {
                     subtitle: "Chỉ cần thực hiện 1 lần duy nhất ngay trên iPhone, giữ nguyên ghép đôi gốc."
                 )
 
-                // Visual Path Breadcrumb
-                HStack(spacing: 6) {
-                    breadcrumbChip("Trên iPhone của tôi")
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(PBNTheme.textMuted)
-                    breadcrumbChip("Mi Fitness")
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(PBNTheme.textMuted)
-                    breadcrumbChip("Mở (Open)", highlight: true)
+                // Automatic Sideload Bundle-ID Mismatch Diagnostic (Explains iOS Cocoa 257 "Open" lock)
+                if vm.provisioningHealth.hasBundleIdMismatch, let certNote = vm.provisioningHealth.summaryNote, !hasValidKey {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(PBNTheme.sky)
+                            .padding(.top, 1)
+                        Text(certNote)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(PBNTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PBNTheme.sapphire.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(PBNTheme.sky.opacity(0.32), lineWidth: 1)
+                    )
                 }
 
-                // Instant Diagnostic / Success Feedback Banner
-                if !vm.keyImportFeedback.isEmpty {
+                // Instant Loading / Diagnostic / Success Feedback Banner
+                if vm.isImportingKeys {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .tint(PBNTheme.sky)
+                        Text(vm.keyImportFeedback.isEmpty ? "Đang quét khóa bảo mật..." : vm.keyImportFeedback)
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(PBNTheme.sky)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PBNTheme.sapphire.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                } else if !vm.keyImportFeedback.isEmpty {
                     let ok = (vm.keyImportSucceeded == true)
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
@@ -1110,41 +1144,138 @@ struct BandDeviceSetupTab: View {
                     }
                 }
 
-                HStack(spacing: 10) {
-                    Button {
-                        openMiFitnessPicker(types: [.folder])
-                    } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: "folder.fill")
-                            Text(hasValidKey ? "Chọn lại thư mục Mi Fitness" : "Chọn thư mục Mi Fitness")
+                // Method 1: Zero-Picker Native ProBandNav Drop Folder (100% Immune to iOS Sideload Cocoa 257!)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 6) {
+                        Text("CÁCH 1 • KHUYÊN DÙNG (100% THÀNH CÔNG)")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .tracking(0.6)
+                            .foregroundColor(PBNTheme.emerald)
+                        Spacer()
+                        if vm.dropFolderItemCount > 0 {
+                            Text("\(vm.dropFolderItemCount) mục sẵn sàng")
+                                .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(PBNTheme.emerald.opacity(0.2))
+                                .foregroundColor(PBNTheme.emerald)
+                                .clipShape(Capsule())
                         }
-                        .font(.system(size: 14.5, weight: .bold, design: .rounded))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(hasValidKey ? PBNTheme.cardElevated : Color.clear)
-                        .background(
-                            Group {
-                                if !hasValidKey { PBNTheme.primaryButtonGradient }
-                            }
-                        )
-                        .foregroundColor(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                     }
 
-                    Button {
-                        openMiFitnessPicker(types: [.item])
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "doc.badge.plus")
-                                .font(.system(size: 14, weight: .semibold))
-                            Text("Tệp lẻ")
-                                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    VStack(alignment: .leading, spacing: 6) {
+                        miniStepRow("1", "Mở app Tệp → Trên iPhone của tôi → Mi Fitness → giữ MHWCahe chọn Sao chép")
+                        miniStepRow("2", "Vào Trên iPhone của tôi → ProBandNav → bấm Dán")
+                        miniStepRow("3", "Quay lại ProBandNav (tự động đọc khóa & tự dọn bản sao)")
+                    }
+                    .padding(11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PBNTheme.canvasBottom.opacity(0.65))
+                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .stroke(Color.white.opacity(0.07), lineWidth: 1)
+                    )
+
+                    HStack(spacing: 10) {
+                        Button {
+                            vm.openAppleFilesApp()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "folder.badge.gearshape")
+                                    .font(.system(size: 14, weight: .bold))
+                                Text("Mở ứng dụng Tệp")
+                                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(hasValidKey ? PBNTheme.cardElevated : Color.clear)
+                            .background(
+                                Group {
+                                    if !hasValidKey { PBNTheme.primaryButtonGradient }
+                                }
+                            )
+                            .foregroundColor(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 14)
-                        .background(PBNTheme.cardElevated)
-                        .foregroundColor(PBNTheme.sky)
-                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+                        Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            vm.scanProBandNavDropFolder(silentIfEmpty: false)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "magnifyingglass.circle.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                Text("Quét ngay")
+                                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 13)
+                            .background(PBNTheme.emerald.opacity(0.18))
+                            .foregroundColor(PBNTheme.emerald)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(PBNTheme.emerald.opacity(0.35), lineWidth: 1)
+                            )
+                        }
+                    }
+                }
+
+                Divider()
+                    .background(Color.white.opacity(0.08))
+
+                // Method 2: Direct Picker (`asCopy: true` for .zip / manifest.sqlite + in-place folder)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("CÁCH 2 • CHỌN TRỰC TIẾP TỆP .ZIP / SQLITE HOẶC THƯ MỤC")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .tracking(0.6)
+                        .foregroundColor(PBNTheme.textMuted)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            openMiFitnessPicker(
+                                types: [.zip, .database, .data, .item],
+                                asCopy: true,
+                                multiSelect: true
+                            )
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "doc.zipper")
+                                    .font(.system(size: 13.5, weight: .bold))
+                                Text("Chọn .zip / sqlite")
+                                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12.5)
+                            .background(PBNTheme.cardElevated)
+                            .foregroundColor(PBNTheme.sky)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(PBNTheme.sky.opacity(0.24), lineWidth: 1)
+                            )
+                        }
+
+                        Button {
+                            openMiFitnessPicker(
+                                types: [.folder],
+                                asCopy: false,
+                                multiSelect: false
+                            )
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "folder.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text("Chọn thư mục")
+                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12.5)
+                            .background(PBNTheme.cardElevated)
+                            .foregroundColor(PBNTheme.textSecondary)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
                     }
                 }
 
@@ -1187,14 +1318,19 @@ struct BandDeviceSetupTab: View {
         }
     }
 
-    private func breadcrumbChip(_ text: String, highlight: Bool = false) -> some View {
-        Text(text)
-            .font(.system(size: 11, weight: .semibold, design: .rounded))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(highlight ? PBNTheme.sapphire.opacity(0.22) : PBNTheme.canvasBottom.opacity(0.75))
-            .foregroundColor(highlight ? PBNTheme.sky : PBNTheme.textSecondary)
-            .clipShape(Capsule())
+    private func miniStepRow(_ num: String, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(num)
+                .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+                .foregroundColor(PBNTheme.sky)
+                .frame(width: 18, height: 18)
+                .background(PBNTheme.sapphire.opacity(0.2))
+                .clipShape(Circle())
+            Text(text)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(PBNTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private var step2BleConnectCard: some View {

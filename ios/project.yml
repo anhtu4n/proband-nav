@@ -54,17 +54,19 @@ targets:
             CFBundleURLSchemes:
               - probandnav
         CFBundleDocumentTypes:
-          - CFBundleTypeName: Mi Fitness Data File
+          - CFBundleTypeName: Mi Fitness Data & Archive
             LSHandlerRank: Alternate
             LSItemContentTypes:
+              - public.zip-archive
+              - public.database
               - public.data
               - public.item
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.probandnav.ios
         PRODUCT_NAME: ProBandNav
-        MARKETING_VERSION: "2.2.0"
-        CURRENT_PROJECT_VERSION: "4"
+        MARKETING_VERSION: "2.3.0"
+        CURRENT_PROJECT_VERSION: "5"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.10"
         TARGETED_DEVICE_FAMILY: "1"

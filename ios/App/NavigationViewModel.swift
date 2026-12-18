@@ -407,11 +407,13 @@ public final class NavigationViewModel: NSObject, ObservableObject {
         opts.size = CGSize(width: 480, height: 480)
         opts.scale = 1.0
         opts.traitCollection = UITraitCollection(userInterfaceStyle: .dark)
-        if #available(iOS 16.0, *) {
+        if #available(iOS 17.0, *) {
             let cfg = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
             cfg.pointOfInterestFilter = .excludingAll
             cfg.showsTraffic = false
             opts.preferredConfiguration = cfg
+        } else {
+            opts.pointOfInterestFilter = .excludingAll
         }
         let snapshotter = MKMapSnapshotter(options: opts)
         guard let snap = try? await snapshotter.start(),

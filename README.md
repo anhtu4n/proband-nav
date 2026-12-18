@@ -26,19 +26,19 @@
 
 ## Hướng Dẫn Cài Đặt & Sử Dụng Chi Tiết (iPhone + Band 9 Pro Quốc Tế)
 
-### Bước 1: Tải file `ProBandNav-v2.0-unsigned.ipa`
-1. Mở mục **Releases** (hoặc tab **Actions** → `Build & Release ProBandNav 2.0 iOS IPA & Band 9 Pro+ RPK`) trên kho GitHub của dự án để tải file **`ProBandNav-v2.0-unsigned.ipa`**.
+### Bước 1: Tải file `ProBandNav-v2.1-unsigned.ipa`
+1. Mở mục **Releases (`v2.1.0`)** trên kho GitHub của dự án để tải file **`ProBandNav-v2.1-unsigned.ipa`** (đã tích hợp sẵn App Icon chính thức, giao diện Obsidian Titanium mới và gói `ProBand Map 2.1` cho vòng đeo).
 2. Cài đặt lên iPhone bằng phần mềm miễn phí **[Sideloadly](https://sideloadly.io/)** hoặc **[AltStore](https://altstore.io/) / SideStore** với tài khoản Apple ID cá nhân:
-   - Cắm cáp iPhone vào máy tính → mở Sideloadly → kéo thả `ProBandNav-v2.0-unsigned.ipa` vào → nhập Apple ID → bấm **Start**.
+   - Cắm cáp iPhone vào máy tính → mở Sideloadly → kéo thả `ProBandNav-v2.1-unsigned.ipa` vào → nhập Apple ID → bấm **Start**.
    - Trên iPhone: vào **Cài đặt → Cài đặt chung → Quản lý VPN & Thiết bị** chọn **Tin cậy (Trust)** chứng chỉ cá nhân, và bật **Chế độ nhà phát triển (Developer Mode)** trong *Quyền riêng tư & Bảo mật* nếu đây là lần đầu cài app sideload.
 
-### Bước 2: Trích xuất khóa kết nối từ Mi Fitness gốc (Chỉ làm 1 lần)
+### Bước 2: Trích xuất khóa kết nối từ Mi Fitness gốc (Chỉ làm 1 lần, hỗ trợ SQLite WAL & NSKeyedArchiver)
 1. Giữ nguyên ghép đôi Band 9 Pro trong ứng dụng **Mi Fitness** gốc trên iPhone (**không hủy ghép đôi**).
-2. Mở **ProBandNav 2.0** trên iPhone → chuyển sang tab **`Band 9 Pro`** → bấm **`Lấy từ Tệp`**.
-3. Duyệt tới **`Trên iPhone của tôi (On My iPhone)` → `Mi Fitness`** → bấm **Mở (Open)**. Khóa `encryptKey` 32 ký tự hex của Band 9 Pro sẽ tự động được trích xuất và lưu bảo mật vào iOS Keychain.
+2. Mở **ProBandNav 2.1** trên iPhone → chuyển sang tab **`Band 9 Pro`** → bấm **`Chọn thư mục Mi Fitness`**.
+3. Duyệt tới **`Trên iPhone của tôi (On My iPhone)` → chạm vào thư mục `Mi Fitness` → bấm nút `Mở (Open)` ở góc trên bên phải**. Khóa `encryptKey` 32 ký tự hex của Band 9 Pro sẽ được trích xuất tức thì kèm phản hồi rung và lưu bảo mật vào iOS Keychain.
 
-### Bước 3: Đẩy `ProBand Map 2.0` lên cổ tay & Dẫn đường
+### Bước 3: Đẩy `ProBand Map 2.1` lên cổ tay & Dẫn đường
 1. **Vuốt đóng Mi Fitness khỏi đa nhiệm iPhone** trước khi kết nối.
-2. Trong tab **`Band 9 Pro`**, bấm **`Kết nối Band Pro`** → bấm **`Đẩy ProBand Map 2.0 lên Band Pro`** (chờ ~4 giây đạt 100%, ứng dụng sẽ tự xuất hiện và mở trên vòng đeo).
-3. Sang tab **`Dẫn đường`**, chọn **`Xe máy (Né cao tốc)`**, gõ địa chỉ hoặc **sao chép link chia sẻ từ Google Maps rồi bấm nút Dán** → bấm **`Bắt đầu dẫn đường lên Band 9 Pro`**.
-4. Bạn có thể khóa màn hình iPhone bỏ vào túi quần; màn hình Band 9 Pro sẽ luôn sáng và dẫn đường mượt mà suốt chuyến đi. Khi tới nơi, bấm **`Nhả cho Mi Fitness`** để đồng bộ sức khỏe bình thường.
+2. Trong tab **`Band 9 Pro`**, bấm **`Kết nối Band 9 Pro`** → bấm **`Đẩy ProBand Map 2.1 lên Band`** (chờ ~4 giây đạt 100%, ứng dụng với biểu tượng mới sẽ tự xuất hiện và mở trên vòng đeo).
+3. Sang tab **`Dẫn đường`**, chọn **`Xe máy • Né CT`**, gõ địa chỉ hoặc bấm **`Dán link Google Maps`** → bấm **`Bắt đầu dẫn đường lên Band 9 Pro`**.
+4. Bạn có thể khóa màn hình iPhone bỏ vào túi quần; màn hình Band 9 Pro sẽ luôn sáng và dẫn đường mượt mà suốt chuyến đi. Khi tới nơi, bấm **`Nhả Mi Fitness`** để đồng bộ sức khỏe bình thường.

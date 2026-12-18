@@ -2,8 +2,8 @@
   <div class="screen" onclick="notifyUserTouch">
     <!-- 1. Idle / Waiting for iPhone Screen -->
     <div class="idle-screen" if="{{ viewState === 'idle' }}">
-      <image class="idle-logo" src="/common/logo.png" />
-      <text class="idle-title">ProBand Map 2.0</text>
+      <image class="idle-logo" src="/common/v2icons/logo_v21.png" />
+      <text class="idle-title">ProBand Map 2.1</text>
       <text class="idle-sub">{{ deviceModelLabel }} • Luôn sáng Eco</text>
 
       <div class="status-pill">

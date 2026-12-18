@@ -1,4 +1,5 @@
 import XCTest
+import SQLite3
 #if canImport(ImageIO)
 import ImageIO
 #endif
@@ -128,5 +129,67 @@ final class ProtocolAndMapTests: XCTestCase {
             GoogleMapsLinkParser.parse("https://www.google.com/maps/place/Ben+Thanh+Market/@10.7725,106.6980,17z"),
             .coordinate(latitude: 10.7725, longitude: 106.6980, label: "Ben Thanh Market")
         )
+    }
+
+    func testMiFitnessNSKeyedArchiverAndSQLiteWALExtraction() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent("MiFitnessTest-\(UUID().uuidString)", isDirectory: true)
+        let regDir = sandbox
+            .appendingPathComponent("MHWCahe", isDirectory: true)
+            .appendingPathComponent("123456789", isDirectory: true)
+            .appendingPathComponent("VirtualDevice_registerList", isDirectory: true)
+        try fm.createDirectory(at: regDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: sandbox) }
+
+        let expectedHex = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        let deviceList: [[String: Any]] = [
+            [
+                "name": "Xiaomi Smart Band 9 Pro",
+                "model": "miwear.watch.n65",
+                "mac": "DC:23:4E:88:9A:BC",
+                "encryptKey": expectedHex
+            ]
+        ]
+        let archivedBplist = try NSKeyedArchiver.archivedData(
+            withRootObject: deviceList,
+            requiringSecureCoding: false
+        )
+        // Verify this really produced an NSKeyedArchiver binary plist ("bplist00")
+        XCTAssertEqual(String(data: archivedBplist.prefix(6), encoding: .ascii), "bplist")
+
+        let dbPath = regDir.appendingPathComponent("manifest.sqlite").path
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbPath, &db), SQLITE_OK)
+        // Enable WAL mode and keep connection open so row stays uncheckpointed in manifest.sqlite-wal!
+        XCTAssertEqual(sqlite3_exec(db, "PRAGMA journal_mode=WAL;", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(
+            sqlite3_exec(
+                db,
+                "CREATE TABLE manifest (key TEXT PRIMARY KEY, filename TEXT, size INTEGER, inline_data BLOB, modification_time INTEGER, last_access_time INTEGER, extended_data BLOB);",
+                nil, nil, nil
+            ),
+            SQLITE_OK
+        )
+
+        var stmt: OpaquePointer?
+        let insertSQL = "INSERT INTO manifest (key, filename, size, inline_data) VALUES ('registerList_sg', NULL, ?, ?);"
+        XCTAssertEqual(sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil), SQLITE_OK)
+        sqlite3_bind_int(stmt, 1, Int32(archivedBplist.count))
+        _ = archivedBplist.withUnsafeBytes { ptr in
+            sqlite3_bind_blob(stmt, 2, ptr.baseAddress, Int32(archivedBplist.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+        sqlite3_finalize(stmt)
+
+        // Extract while `db` is STILL open (data lives in manifest.sqlite-wal, just like live iOS Mi Fitness!)
+        let report = MiFitnessKeyExtractor.extractKeysWithReport(from: sandbox)
+        sqlite3_close(db)
+
+        XCTAssertEqual(report.manifestsFoundCount, 1)
+        XCTAssertEqual(report.keys.count, 1)
+        XCTAssertEqual(report.keys.first?.hexKey, expectedHex)
+        XCTAssertEqual(report.keys.first?.name, "Xiaomi Smart Band 9 Pro")
+        XCTAssertEqual(report.keys.first?.isProBand, true)
+        XCTAssertEqual(report.keys.first?.macSuffix, "9A:BC")
     }
 }

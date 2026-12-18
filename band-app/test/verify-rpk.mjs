@@ -19,9 +19,9 @@ import {
 } from "../src/common/protocol.js"
 
 const distDir = path.resolve("dist")
-const rpkPath = path.join(distDir, "com.probandnav.map.release.2.0.0.rpk")
+const rpkPath = path.join(distDir, "com.probandnav.map.release.2.1.0.rpk")
 
-console.log("1. Verifying compiled Vela RPK v2.0.0 binary & RSA signature block...")
+console.log("1. Verifying compiled Vela RPK v2.1.0 binary & RSA signature block...")
 assert.ok(fs.existsSync(rpkPath), `Missing compiled RPK at ${rpkPath}`)
 const rpkBytes = fs.readFileSync(rpkPath)
 assert.equal(rpkBytes[0], 0x50)
@@ -63,20 +63,21 @@ with zipfile.ZipFile(sys.argv[1], "r") as z:
 const info = JSON.parse(inspectJson)
 assert.ok(info.names.includes("META-INF/CERT"), "RPK must include META-INF/CERT")
 assert.equal(info.manifest.package, "com.probandnav.map")
-assert.equal(info.manifest.versionCode, 2, "versionCode must be bumped to 2 for v2.0")
+assert.equal(info.manifest.versionCode, 3, "versionCode must be bumped to 3 for v2.1")
 assert.equal(info.manifest.config.designWidth, 336, "designWidth must be 336 for Band 9 Pro+")
 assert.equal(info.manifest.minAPILevel, 1)
 assert.equal(info.has_bad_brightness, false, "Must NEVER call brightness.getMode/setMode (hangs Vela bands)")
 assert.equal(info.has_keep_screen_on, true, "Must keep screen continuously ON via setKeepScreenOn")
 assert.equal(info.has_data_uri, false, "Must NEVER render data:image/ URIs (freezes Vela bands)")
 
+assert.ok(info.png_types["common/v2icons/logo_v21.png"], "Must include new official logo_v21.png")
 assert.ok(info.png_types["common/v2icons/speed_camera.png"], "Must include speed_camera.png")
 assert.ok(info.png_types["common/v2icons/traffic_light.png"], "Must include traffic_light.png")
 for (const [pngName, meta] of Object.entries(info.png_types)) {
   assert.equal(meta.color_type, 6, `Bundled asset ${pngName} must be Truecolor RGBA (color_type=6)`)
   assert.equal(meta.bit_depth, 8)
 }
-console.log(`   OK: RPK v2.0.0 (${(rpkBytes.length / 1024).toFixed(1)} KB) signed & verified (${Object.keys(info.png_types).length} RGBA assets).`)
+console.log(`   OK: RPK v2.1.0 (${(rpkBytes.length / 1024).toFixed(1)} KB) signed & verified (${Object.keys(info.png_types).length} RGBA assets).`)
 
 console.log("2. Verifying Base64 chunk assembly & FNV-1a checksum parity...")
 assert.equal(fnv1aHex(Buffer.from("ProBandNav-Band9Pro", "utf-8")), "c2569932")

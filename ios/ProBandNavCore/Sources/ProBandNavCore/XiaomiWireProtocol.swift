@@ -288,7 +288,7 @@ public enum XiaomiWireProtocol {
         cd.writeUInt32(1, 1) // 1 = iOS (0 = Android)
         cd.writeFloat(2, 1.0)
         cd.writeString(3, phoneModel)
-        cd.writeUInt32(4, 224)
+        cd.writeUInt32(4, 0xFFFF_FFFF) // Full companion capability mask (Type 20 RPK + Interconnect)
         cd.writeString(5, region)
         return cd.data
     }

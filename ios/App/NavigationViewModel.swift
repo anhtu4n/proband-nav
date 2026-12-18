@@ -13,8 +13,13 @@ import ProBandNavCore
 @MainActor
 public final class NavigationViewModel: NSObject, ObservableObject {
 
+    @Published public var selectedTab: Int = 0
     @Published public var searchQuery: String = ""
     @Published public var authKeyInput: String = ""
+    @Published public var candidateHexKeys: [String] = []
+    @Published public var discoveredKeys: [MiFitnessKeyExtractor.DiscoveredBandKey] = []
+    @Published public var keyImportFeedback: String = ""
+    @Published public var keyImportSucceeded: Bool? = nil
     @Published public var vehicleProfile: FreeOSRMRoutingService.VehicleProfile = .motorbike
     @Published public var riderSettings = RiderSmartSettings() {
         didSet {
@@ -61,7 +66,9 @@ public final class NavigationViewModel: NSObject, ObservableObject {
 
     public override init() {
         super.init()
-        self.authKeyInput = MiFitnessKeyExtractor.loadKeyFromKeychain() ?? ""
+        let storedCandidates = MiFitnessKeyExtractor.loadCandidateKeysFromKeychain()
+        self.candidateHexKeys = storedCandidates
+        self.authKeyInput = storedCandidates.first ?? (MiFitnessKeyExtractor.loadKeyFromKeychain() ?? "")
         if let savedData = UserDefaults.standard.data(forKey: Self.settingsDefaultsKey),
            let decoded = try? JSONDecoder().decode(RiderSmartSettings.self, from: savedData) {
             self.riderSettings = decoded
@@ -76,6 +83,15 @@ public final class NavigationViewModel: NSObject, ObservableObject {
             locationManager.allowsBackgroundLocationUpdates = true
         }
         locationManager.pausesLocationUpdatesAutomatically = false
+
+        bandSession.onAuthenticatedKeyHex = { [weak self] winningHex in
+            guard let self else { return }
+            self.authKeyInput = winningHex
+            var reordered = [winningHex] + self.candidateHexKeys.filter { $0 != winningHex }
+            if reordered.isEmpty { reordered = [winningHex] }
+            self.candidateHexKeys = reordered
+            MiFitnessKeyExtractor.saveCandidateKeysToKeychain(reordered)
+        }
 
         bandSession.onBandZoomCommand = { [weak self] newZoom in
             guard let self else { return }
@@ -121,27 +137,55 @@ public final class NavigationViewModel: NSObject, ObservableObject {
 
     // MARK: - AuthKey & BLE Setup
 
+    @discardableResult
     public func importKeysFromMiFitnessFolder(_ folderURL: URL) -> [MiFitnessKeyExtractor.DiscoveredBandKey] {
-        let keys = MiFitnessKeyExtractor.extractKeys(from: folderURL)
-        if let best = keys.first {
-            authKeyInput = best.hexKey
-            _ = MiFitnessKeyExtractor.saveKeyToKeychain(best.hexKey)
+        let report = MiFitnessKeyExtractor.extractKeysWithReport(from: folderURL)
+        self.discoveredKeys = report.keys
+        self.keyImportFeedback = report.diagnosticMessage
+        self.keyImportSucceeded = !report.keys.isEmpty
+
+        let feedbackGen = UINotificationFeedbackGenerator()
+        if let best = report.keys.first {
+            let allHex = report.keys.map(\.hexKey)
+            self.authKeyInput = best.hexKey
+            self.candidateHexKeys = allHex
+            MiFitnessKeyExtractor.saveCandidateKeysToKeychain(allHex)
+            feedbackGen.notificationOccurred(.success)
+        } else {
+            feedbackGen.notificationOccurred(.warning)
         }
-        return keys
+        return report.keys
+    }
+
+    public func handleFileImporterFailure(_ error: Error) {
+        self.keyImportSucceeded = false
+        self.keyImportFeedback = "Không thể mở thư mục đã chọn (\(error.localizedDescription)). Vui lòng bấm lại và chọn: Trên iPhone của tôi → Mi Fitness → Mở."
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
     }
 
     public func connectBand() {
-        _ = MiFitnessKeyExtractor.saveKeyToKeychain(authKeyInput)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        var candidates: [String] = []
+        if let norm = MiFitnessKeyExtractor.normalizeHexKey(authKeyInput) {
+            candidates.append(norm)
+        }
+        for k in candidateHexKeys where !candidates.contains(k) {
+            candidates.append(k)
+        }
+        if !candidates.isEmpty {
+            MiFitnessKeyExtractor.saveCandidateKeysToKeychain(candidates)
+        }
         bandSession.currentSettings = riderSettings
-        bandSession.connect(hexAuthKey: authKeyInput)
+        bandSession.connect(hexAuthKeys: candidates.isEmpty ? [authKeyInput] : candidates)
     }
 
     public func installBundledBandApp() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         guard let rpkURL = Bundle.main.url(forResource: "com.probandnav.map", withExtension: "rpk"),
               let rpkData = try? Data(contentsOf: rpkURL) else {
             return
         }
-        bandSession.installBundledRpk(rpkData, versionCode: 2)
+        bandSession.installBundledRpk(rpkData, versionCode: 3)
     }
 
     // MARK: - One-Tap Pin Phạt Nguội Camera

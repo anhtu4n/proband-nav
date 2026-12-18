@@ -44,6 +44,8 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
     private var txWriteChar: CBCharacteristic?
 
     private var authKeyData: Data?
+    private var candidateAuthKeys: [(hex: String, data: Data)] = []
+    public var onAuthenticatedKeyHex: ((String) -> Void)?
     private var phoneNonce = Data()
     private var sessionKeys: XiaomiCrypto.SessionKeys?
     private var txSeq: UInt8 = 0
@@ -72,12 +74,25 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
     // MARK: - Public Lifecycle
 
     public func connect(hexAuthKey: String) {
-        guard let key = XiaomiCrypto.dataFromHex(hexAuthKey) else {
+        connect(hexAuthKeys: [hexAuthKey])
+    }
+
+    public func connect(hexAuthKeys: [String]) {
+        var parsed: [(hex: String, data: Data)] = []
+        for raw in hexAuthKeys {
+            if let norm = MiFitnessKeyExtractor.normalizeHexKey(raw),
+               let d = XiaomiCrypto.dataFromHex(norm),
+               !parsed.contains(where: { $0.hex == norm }) {
+                parsed.append((norm, d))
+            }
+        }
+        guard let first = parsed.first else {
             phase = .error
-            statusMessage = "AuthKey không hợp lệ (cần đúng 32 ký tự hex từ thư mục Mi Fitness)"
+            statusMessage = "Chưa có AuthKey hợp lệ (cần 32 ký tự hex từ thư mục Mi Fitness)"
             return
         }
-        self.authKeyData = key
+        self.authKeyData = first.data
+        self.candidateAuthKeys = parsed
         self.sessionKeys = nil
         self.txSeq = 0
         self.bandAppReady = false
@@ -426,27 +441,46 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         let sub = fields.first(where: { $0.number == 2 })?.varint ?? 0
 
         if cType == 1 && sub == 26 {
-            guard let authKey = authKeyData,
-                  let dv = XiaomiWireProtocol.parseDeviceVerify(cmdBytes) else {
+            guard let dv = XiaomiWireProtocol.parseDeviceVerify(cmdBytes),
+                  !candidateAuthKeys.isEmpty || authKeyData != nil else {
                 phase = .error
                 statusMessage = "Vòng đeo chưa ghép đôi với Mi Fitness (status 4)"
                 return
             }
-            let keys = XiaomiCrypto.deriveSessionKeys(
-                authKey: authKey,
-                phoneNonce: phoneNonce,
-                bandNonce: dv.bandNonce
-            )
-            let expectedHmac = XiaomiCrypto.hmacSHA256(
-                key: keys.decKey,
-                message: dv.bandNonce + phoneNonce
-            )
-            guard expectedHmac == dv.hmac else {
+
+            let pool: [(hex: String, data: Data)] = candidateAuthKeys.isEmpty
+                ? [("", authKeyData!)]
+                : candidateAuthKeys
+
+            var matchedKeys: XiaomiCrypto.SessionKeys?
+            var matchedHex: String?
+            for candidate in pool {
+                let derived = XiaomiCrypto.deriveSessionKeys(
+                    authKey: candidate.data,
+                    phoneNonce: phoneNonce,
+                    bandNonce: dv.bandNonce
+                )
+                let expectedHmac = XiaomiCrypto.hmacSHA256(
+                    key: derived.decKey,
+                    message: dv.bandNonce + phoneNonce
+                )
+                if expectedHmac == dv.hmac {
+                    matchedKeys = derived
+                    matchedHex = candidate.hex
+                    self.authKeyData = candidate.data
+                    break
+                }
+            }
+
+            guard let keys = matchedKeys else {
                 phase = .error
-                statusMessage = "AuthKey không khớp với vòng đeo này — hãy chọn lại thư mục Mi Fitness"
+                statusMessage = "AuthKey không khớp với vòng đeo đang đeo — hãy mở Mi Fitness đồng bộ 1 lần rồi bấm Lấy khóa lại"
                 return
             }
             self.sessionKeys = keys
+            if let hex = matchedHex, !hex.isEmpty {
+                onAuthenticatedKeyHex?(hex)
+            }
 
             let appHmac = XiaomiCrypto.hmacSHA256(
                 key: keys.encKey,

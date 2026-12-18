@@ -1,4 +1,4 @@
-name: Build & Release ProBandNav 2.0 iOS IPA & Band 9 Pro+ RPK
+name: Build & Release ProBandNav 2.1 iOS IPA & Band 9 Pro+ RPK
 
 on:
   push:
@@ -20,22 +20,22 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify compiled Band 9 Pro+ RPK v2.0.0 contract & 60Hz math
+      - name: Verify compiled Band 9 Pro+ RPK v2.1.0 contract & 60Hz math
         working-directory: band-app
         run: node test/verify-rpk.mjs
 
-      - name: Ensure Release v2.0.0 exists & attach Band 9 Pro+ RPK
+      - name: Ensure Release v2.1.0 exists & attach Band 9 Pro+ RPK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v2.0.0"
+          TAG="v2.1.0"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
-              band-app/dist/com.probandnav.map.release.2.0.0.rpk \
-              --title "ProBandNav v2.0.0 (iPhone IPA + Xiaomi Band 9 Pro / 10 Pro / 11 Pro RPK)" \
-              --notes "Bản phát hành tự động ProBandNav v2.0: Bản đồ đường phố thực OpenStreetMap \$0, Cảnh báo Phạt nguội / Cột đèn giao thông / Tốc độ, Rung đa nhịp tùy chỉnh & Chế độ Luôn sáng True-Black AMOLED mát máy cho Xiaomi Band 9 Pro trở lên. Tải ProBandNav-v2.0-unsigned.ipa và cài vào iPhone bằng Sideloadly hoặc AltStore."
+              band-app/dist/com.probandnav.map.release.2.1.0.rpk \
+              --title "ProBandNav v2.1.0 (Logo Mới, Giao Diện Obsidian Hiện Đại & Sửa Lỗi Lấy Khóa Mi Fitness iOS)" \
+              --notes "Bản cập nhật lớn ProBandNav v2.1.0: (1) Thiết kế App Icon 1024x1024 & Logo chính thức trên cả iPhone lẫn Band 9 Pro; (2) Sửa triệt để bộ đọc khóa NSKeyedArchiver + SQLite WAL cho thư mục Trên iPhone của tôi -> Mi Fitness kèm phản hồi tức thì; (3) Đại tu toàn bộ giao diện iOS phong cách Obsidian Titanium & Sapphire-Emerald hiện đại, biển báo tốc độ chuẩn Việt Nam và mô phỏng phần cứng Band 9 Pro trực quan."
           else
-            gh release upload "$TAG" band-app/dist/com.probandnav.map.release.2.0.0.rpk --clobber
+            gh release upload "$TAG" band-app/dist/com.probandnav.map.release.2.1.0.rpk --clobber
           fi
 
   build-ios-ipa:
@@ -48,11 +48,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Swift Core Protocol, OSM Safety & True-Black Map PNG Tests
+      - name: Run Swift Core Protocol, NSKeyedArchiver WAL & True-Black Map PNG Tests
         working-directory: ios/ProBandNavCore
         run: swift test
 
-      - name: Generate Xcode project & compile unsigned iOS IPA
+      - name: Generate Xcode project & compile unsigned iOS IPA with AppIcon Assets.car
         working-directory: ios
         run: |
           set -euo pipefail
@@ -77,32 +77,33 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
             build
-          rm -rf Payload ProBandNav-v2.0-unsigned.ipa
+          rm -rf Payload ProBandNav-v2.1-unsigned.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/ProBandNav.app Payload/
           test -f Payload/ProBandNav.app/com.probandnav.map.rpk
-          zip -qry ProBandNav-v2.0-unsigned.ipa Payload
-          ls -lh ProBandNav-v2.0-unsigned.ipa
+          test -f Payload/ProBandNav.app/Assets.car
+          zip -qry ProBandNav-v2.1-unsigned.ipa Payload
+          ls -lh ProBandNav-v2.1-unsigned.ipa
 
       - name: Upload Actions Artifacts (IPA + Band 9 Pro RPK)
         uses: actions/upload-artifact@v4
         with:
-          name: ProBandNav-v2.0-${{ matrix.runner }}
+          name: ProBandNav-v2.1-${{ matrix.runner }}
           path: |
-            ios/ProBandNav-v2.0-unsigned.ipa
-            band-app/dist/com.probandnav.map.release.2.0.0.rpk
+            ios/ProBandNav-v2.1-unsigned.ipa
+            band-app/dist/com.probandnav.map.release.2.1.0.rpk
 
-      - name: Attach ProBandNav-v2.0-unsigned.ipa to GitHub Release v2.0.0
+      - name: Attach ProBandNav-v2.1-unsigned.ipa to GitHub Release v2.1.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v2.0.0"
+          TAG="v2.1.0"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
-              ios/ProBandNav-v2.0-unsigned.ipa \
-              band-app/dist/com.probandnav.map.release.2.0.0.rpk \
-              --title "ProBandNav v2.0.0 (iPhone IPA + Xiaomi Band 9 Pro / 10 Pro / 11 Pro RPK)" \
-              --notes "Bản phát hành tự động ProBandNav v2.0: Bản đồ đường phố thực OpenStreetMap \$0, Cảnh báo Phạt nguội / Cột đèn giao thông / Tốc độ, Rung đa nhịp tùy chỉnh & Chế độ Luôn sáng True-Black AMOLED mát máy cho Xiaomi Band 9 Pro trở lên. Tải ProBandNav-v2.0-unsigned.ipa và cài vào iPhone bằng Sideloadly hoặc AltStore."
+              ios/ProBandNav-v2.1-unsigned.ipa \
+              band-app/dist/com.probandnav.map.release.2.1.0.rpk \
+              --title "ProBandNav v2.1.0 (Logo Mới, Giao Diện Obsidian Hiện Đại & Sửa Lỗi Lấy Khóa Mi Fitness iOS)" \
+              --notes "Bản cập nhật lớn ProBandNav v2.1.0: (1) Thiết kế App Icon 1024x1024 & Logo chính thức trên cả iPhone lẫn Band 9 Pro; (2) Sửa triệt để bộ đọc khóa NSKeyedArchiver + SQLite WAL cho thư mục Trên iPhone của tôi -> Mi Fitness kèm phản hồi tức thì; (3) Đại tu toàn bộ giao diện iOS phong cách Obsidian Titanium & Sapphire-Emerald hiện đại, biển báo tốc độ chuẩn Việt Nam và mô phỏng phần cứng Band 9 Pro trực quan."
           else
-            gh release upload "$TAG" ios/ProBandNav-v2.0-unsigned.ipa --clobber
+            gh release upload "$TAG" ios/ProBandNav-v2.1-unsigned.ipa --clobber
           fi

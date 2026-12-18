@@ -17,13 +17,38 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.1.0</string>
+    <string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>ITSAppUsesNonExemptEncryption</key>
+    <false/>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>UILaunchScreen</key>
+    <dict>
+        <key>UIColorName</key>
+        <string>LaunchBackground</string>
+    </dict>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+    </dict>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+    </array>
+    <key>UIRequiredDeviceCapabilities</key>
+    <array>
+        <string>arm64</string>
+        <string>bluetooth-le</string>
+    </array>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>ProBandNav cần quyền Bluetooth để cài đặt ứng dụng bản đồ và truyền bản đồ 60Hz trực tiếp sang Xiaomi Smart Band 9 Pro / 10 Pro / 11 Pro.</string>
+    <string>ProBandNav cần quyền Bluetooth để kết nối và truyền bản đồ 60Hz trực tiếp sang Xiaomi Smart Band 9 Pro / 10 Pro / 11 Pro.</string>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>ProBandNav cần vị trí GPS để tính lộ trình và cập nhật góc xoay bản đồ theo hướng xe chạy.</string>
     <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
@@ -44,7 +69,19 @@
             </array>
         </dict>
     </array>
-    <key>UILaunchScreen</key>
-    <dict/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Mi Fitness Data File</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.data</string>
+                <string>public.item</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>

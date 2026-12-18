@@ -1,6 +1,7 @@
 name: ProBandNav
 options:
   bundleIdPrefix: com.probandnav
+  developmentLanguage: vi
   deploymentTarget:
     iOS: "16.4"
 packages:
@@ -19,11 +20,51 @@ targets:
         buildPhase: resources
     info:
       path: App/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: vi
+        CFBundleDisplayName: ProBandNav
+        CFBundleExecutable: $(EXECUTABLE_NAME)
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
+        CFBundleInfoDictionaryVersion: "6.0"
+        CFBundleName: $(PRODUCT_NAME)
+        CFBundlePackageType: APPL
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIRequiredDeviceCapabilities:
+          - arm64
+          - bluetooth-le
+        NSBluetoothAlwaysUsageDescription: "ProBandNav cần quyền Bluetooth để kết nối và truyền bản đồ 60Hz trực tiếp sang Xiaomi Smart Band 9 Pro / 10 Pro / 11 Pro."
+        NSLocationWhenInUseUsageDescription: "ProBandNav cần vị trí GPS để tính lộ trình và cập nhật góc xoay bản đồ theo hướng xe chạy."
+        NSLocationAlwaysAndWhenInUseUsageDescription: "Cho phép vị trí nền giúp màn hình Xiaomi Band Pro tiếp tục cập nhật bản đồ mượt mà ngay cả khi bạn tắt màn hình iPhone bỏ vào túi."
+        UIBackgroundModes:
+          - bluetooth-central
+          - location
+        LSSupportsOpeningDocumentsInPlace: true
+        UIFileSharingEnabled: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.probandnav.ios
+            CFBundleURLSchemes:
+              - probandnav
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Mi Fitness Data File
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.data
+              - public.item
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.probandnav.ios
-        MARKETING_VERSION: "2.1.0"
-        CURRENT_PROJECT_VERSION: "3"
+        PRODUCT_NAME: ProBandNav
+        MARKETING_VERSION: "2.2.0"
+        CURRENT_PROJECT_VERSION: "4"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.10"
         TARGETED_DEVICE_FAMILY: "1"

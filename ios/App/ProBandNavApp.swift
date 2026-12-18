@@ -134,14 +134,84 @@ struct ProBandNavApp: App {
             MainTabContainerView(vm: vm)
                 .preferredColorScheme(.dark)
                 .onOpenURL { url in
-                    if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                       let q = comps.queryItems?.first(where: { $0.name == "q" || $0.name == "url" })?.value {
+                    if url.isFileURL {
+                        vm.selectedTab = 1
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                            _ = vm.importKeysFromMiFitnessFolder(url)
+                        }
+                    } else if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                              let q = comps.queryItems?.first(where: { $0.name == "q" || $0.name == "url" })?.value {
                         vm.selectedTab = 0
                         vm.searchQuery = q
                         Task { await vm.startRouteFromInput() }
                     }
                 }
         }
+    }
+}
+
+/// Direct UIKit Document Picker presenter — completely immune to SwiftUI's multiple-.fileImporter
+/// presentation conflict and swipe-down stuck-binding bugs across iOS 16–26.
+@MainActor
+final class NativeDocumentPicker: NSObject, UIDocumentPickerDelegate {
+    static let shared = NativeDocumentPicker()
+
+    private var onPick: ((URL) -> Void)?
+    private var onError: ((String) -> Void)?
+    private weak var activePicker: UIDocumentPickerViewController?
+
+    func present(
+        contentTypes: [UTType],
+        onPick: @escaping (URL) -> Void,
+        onError: @escaping (String) -> Void
+    ) {
+        guard let presenter = Self.topViewController() else {
+            onError("Không thể mở cửa sổ Tệp trên màn hình hiện tại.")
+            return
+        }
+        if let existing = activePicker {
+            existing.dismiss(animated: false)
+        }
+
+        self.onPick = onPick
+        self.onError = onError
+
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        self.activePicker = picker
+
+        presenter.present(picker, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let picked = urls.first
+        let callback = self.onPick
+        self.onPick = nil
+        self.onError = nil
+        self.activePicker = nil
+        if let url = picked {
+            callback?(url)
+        }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        self.onPick = nil
+        self.onError = nil
+        self.activePicker = nil
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let keyWindow = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+        var top = keyWindow?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
     }
 }
 
@@ -175,7 +245,7 @@ struct MainTabContainerView: View {
 // MARK: - Brand Logo & Header Bar
 
 struct BrandLogoBadge: View {
-    var size: CGFloat = 42
+    var size: CGFloat = 44
 
     var body: some View {
         Group {
@@ -220,16 +290,16 @@ struct BrandTopHeader: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            BrandLogoBadge(size: 42)
+            BrandLogoBadge(size: 44)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text("ProBandNav")
-                        .font(.system(size: 20, weight: .bold, design: .rounded))
+                        .font(.system(size: 22, weight: .bold, design: .rounded))
                         .foregroundColor(PBNTheme.textPrimary)
-                    Text("2.1")
+                    Text("2.2")
                         .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(PBNTheme.sapphire.opacity(0.22))
                         .foregroundColor(PBNTheme.sky)
@@ -342,7 +412,7 @@ struct RouteCockpitTab: View {
                 routeCoords: vm.activeRouteCoordinates,
                 hazards: vm.corridorHazards
             )
-            .frame(height: 256)
+            .frame(height: 304)
             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -352,19 +422,19 @@ struct RouteCockpitTab: View {
 
             // Top Map Overlay: Vietnamese Speed Limit Sign + Real OSM Data Pill
             HStack(alignment: .top) {
-                VietnameseSpeedLimitBadge(limitKmh: vm.speedLimitKmh, size: 42)
+                VietnameseSpeedLimitBadge(limitKmh: vm.speedLimitKmh, size: 46)
 
                 Spacer()
 
                 HStack(spacing: 6) {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundColor(PBNTheme.sky)
                     Text(vm.realRoadCountInTile > 0 ? "\(vm.realRoadCountInTile) đường OSM thực" : "\(vm.corridorHazards.count) điểm Phạt nguội/Đèn GT")
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundColor(PBNTheme.textPrimary)
                 }
-                .padding(.horizontal, 11)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .background(.ultraThinMaterial)
                 .clipShape(Capsule())
@@ -386,12 +456,12 @@ struct RouteCockpitTab: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: iconForVehicle(profile))
-                                    .font(.system(size: 11, weight: .bold))
+                                    .font(.system(size: 12, weight: .bold))
                                 Text(shortTitleForVehicle(profile))
-                                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                             }
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, 9)
                             .frame(maxWidth: .infinity)
                             .background(
                                 Group {
@@ -407,7 +477,7 @@ struct RouteCockpitTab: View {
                         }
                     }
                 }
-                .padding(4)
+                .padding(5)
                 .background(.ultraThinMaterial)
                 .clipShape(Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
@@ -415,7 +485,7 @@ struct RouteCockpitTab: View {
                 .padding(.bottom, 12)
             }
         }
-        .frame(height: 256)
+        .frame(height: 304)
     }
 
     private func iconForVehicle(_ profile: FreeOSRMRoutingService.VehicleProfile) -> String {
@@ -836,8 +906,6 @@ struct BandDeviceSetupTab: View {
     @ObservedObject var vm: NavigationViewModel
     @ObservedObject private var session: CoreBluetoothBandSession
 
-    @State private var showFolderImporter = false
-    @State private var showFileImporter = false
     @State private var showManualKeyEntry = false
 
     init(vm: NavigationViewModel) {
@@ -869,42 +937,24 @@ struct BandDeviceSetupTab: View {
                 .padding(.bottom, 30)
             }
         }
-        .fileImporter(
-            isPresented: $showFolderImporter,
-            allowedContentTypes: [.folder],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                if let url = urls.first {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                        _ = vm.importKeysFromMiFitnessFolder(url)
-                    }
+    }
+
+    private func openMiFitnessPicker(types: [UTType]) {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        NativeDocumentPicker.shared.present(
+            contentTypes: types,
+            onPick: { url in
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                    _ = vm.importKeysFromMiFitnessFolder(url)
                 }
-            case .failure(let error):
+            },
+            onError: { msg in
                 withAnimation {
-                    vm.handleFileImporterFailure(error)
+                    vm.keyImportSucceeded = false
+                    vm.keyImportFeedback = msg
                 }
             }
-        }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                if let url = urls.first {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                        _ = vm.importKeysFromMiFitnessFolder(url)
-                    }
-                }
-            case .failure(let error):
-                withAnimation {
-                    vm.handleFileImporterFailure(error)
-                }
-            }
-        }
+        )
     }
 
     private var wearableHeroCard: some View {
@@ -1062,16 +1112,15 @@ struct BandDeviceSetupTab: View {
 
                 HStack(spacing: 10) {
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        showFolderImporter = true
+                        openMiFitnessPicker(types: [.folder])
                     } label: {
                         HStack(spacing: 7) {
                             Image(systemName: "folder.fill")
                             Text(hasValidKey ? "Chọn lại thư mục Mi Fitness" : "Chọn thư mục Mi Fitness")
                         }
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                        .font(.system(size: 14.5, weight: .bold, design: .rounded))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
+                        .padding(.vertical, 14)
                         .background(hasValidKey ? PBNTheme.cardElevated : Color.clear)
                         .background(
                             Group {
@@ -1079,20 +1128,23 @@ struct BandDeviceSetupTab: View {
                             }
                         )
                         .foregroundColor(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                     }
 
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        showFileImporter = true
+                        openMiFitnessPicker(types: [.item])
                     } label: {
-                        Image(systemName: "doc.badge.plus")
-                            .font(.system(size: 15, weight: .semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 13)
-                            .background(PBNTheme.cardElevated)
-                            .foregroundColor(PBNTheme.sky)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.badge.plus")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text("Tệp lẻ")
+                                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        }
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 14)
+                        .background(PBNTheme.cardElevated)
+                        .foregroundColor(PBNTheme.sky)
+                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                     }
                 }
 

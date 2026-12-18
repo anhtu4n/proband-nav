@@ -1,4 +1,4 @@
-name: Build & Release ProBandNav 2.1 iOS IPA & Band 9 Pro+ RPK
+name: Build & Release ProBandNav 2.2 iOS IPA & Band 9 Pro+ RPK
 
 on:
   push:
@@ -24,16 +24,16 @@ jobs:
         working-directory: band-app
         run: node test/verify-rpk.mjs
 
-      - name: Ensure Release v2.1.0 exists & attach Band 9 Pro+ RPK
+      - name: Ensure Release v2.2.0 exists & attach Band 9 Pro+ RPK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v2.1.0"
+          TAG="v2.2.0"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
               band-app/dist/com.probandnav.map.release.2.1.0.rpk \
-              --title "ProBandNav v2.1.0 (Logo Mới, Giao Diện Obsidian Hiện Đại & Sửa Lỗi Lấy Khóa Mi Fitness iOS)" \
-              --notes "Bản cập nhật lớn ProBandNav v2.1.0: (1) Thiết kế App Icon 1024x1024 & Logo chính thức trên cả iPhone lẫn Band 9 Pro; (2) Sửa triệt để bộ đọc khóa NSKeyedArchiver + SQLite WAL cho thư mục Trên iPhone của tôi -> Mi Fitness kèm phản hồi tức thì; (3) Đại tu toàn bộ giao diện iOS phong cách Obsidian Titanium & Sapphire-Emerald hiện đại, biển báo tốc độ chuẩn Việt Nam và mô phỏng phần cứng Band 9 Pro trực quan."
+              --title "ProBandNav v2.2.0 (Tràn Màn Hình iPhone 14 Pro Max + Mở Thư Mục Mi Fitness UIKit Trực Tiếp)" \
+              --notes "Bản vá quan trọng ProBandNav v2.2.0: (1) Sửa triệt để lỗi XcodeGen ghi đè mất UILaunchScreen & quyền Bluetooth/Vị trí trong Info.plist — ứng dụng hiển thị tràn viền 100% đúng chuẩn độ phân giải iPhone 14 Pro Max / 15 Pro Max / 16 Pro Max; (2) Thay thế trình chọn tệp SwiftUI bị xung đột bằng bộ chọn UIKit trực tiếp (NativeDocumentPicker) giúp nút Chọn thư mục Mi Fitness và Tệp lẻ mở tức thì 100%, kèm hỗ trợ chia sẻ tệp trực tiếp từ app Tệp sang ProBandNav."
           else
             gh release upload "$TAG" band-app/dist/com.probandnav.map.release.2.1.0.rpk --clobber
           fi
@@ -52,7 +52,7 @@ jobs:
         working-directory: ios/ProBandNavCore
         run: swift test
 
-      - name: Generate Xcode project & compile unsigned iOS IPA with AppIcon Assets.car
+      - name: Generate Xcode project, verify Info.plist & compile unsigned iOS IPA
         working-directory: ios
         run: |
           set -euo pipefail
@@ -77,33 +77,54 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
             build
-          rm -rf Payload ProBandNav-v2.1-unsigned.ipa
+          rm -rf Payload ProBandNav-v2.2-unsigned.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/ProBandNav.app Payload/
           test -f Payload/ProBandNav.app/com.probandnav.map.rpk
           test -f Payload/ProBandNav.app/Assets.car
-          zip -qry ProBandNav-v2.1-unsigned.ipa Payload
-          ls -lh ProBandNav-v2.1-unsigned.ipa
+          python3 - <<'PY'
+          import plistlib, sys
+          with open("Payload/ProBandNav.app/Info.plist", "rb") as f:
+              pl = plistlib.load(f)
+          required = [
+              "UILaunchScreen",
+              "UIApplicationSceneManifest",
+              "UISupportedInterfaceOrientations",
+              "NSBluetoothAlwaysUsageDescription",
+              "NSLocationWhenInUseUsageDescription",
+              "NSLocationAlwaysAndWhenInUseUsageDescription",
+              "UIBackgroundModes",
+              "CFBundleIcons",
+          ]
+          missing = [k for k in required if k not in pl]
+          if missing:
+              print("ERROR: Missing critical Info.plist keys:", missing, file=sys.stderr)
+              sys.exit(1)
+          assert pl.get("CFBundleShortVersionString") == "2.2.0", f"Unexpected version: {pl.get('CFBundleShortVersionString')}"
+          print("VERIFIED Info.plist keys OK:", required, "version:", pl.get("CFBundleShortVersionString"))
+          PY
+          zip -qry ProBandNav-v2.2-unsigned.ipa Payload
+          ls -lh ProBandNav-v2.2-unsigned.ipa
 
       - name: Upload Actions Artifacts (IPA + Band 9 Pro RPK)
         uses: actions/upload-artifact@v4
         with:
-          name: ProBandNav-v2.1-${{ matrix.runner }}
+          name: ProBandNav-v2.2-${{ matrix.runner }}
           path: |
-            ios/ProBandNav-v2.1-unsigned.ipa
+            ios/ProBandNav-v2.2-unsigned.ipa
             band-app/dist/com.probandnav.map.release.2.1.0.rpk
 
-      - name: Attach ProBandNav-v2.1-unsigned.ipa to GitHub Release v2.1.0
+      - name: Attach ProBandNav-v2.2-unsigned.ipa to GitHub Release v2.2.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v2.1.0"
+          TAG="v2.2.0"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
-              ios/ProBandNav-v2.1-unsigned.ipa \
+              ios/ProBandNav-v2.2-unsigned.ipa \
               band-app/dist/com.probandnav.map.release.2.1.0.rpk \
-              --title "ProBandNav v2.1.0 (Logo Mới, Giao Diện Obsidian Hiện Đại & Sửa Lỗi Lấy Khóa Mi Fitness iOS)" \
-              --notes "Bản cập nhật lớn ProBandNav v2.1.0: (1) Thiết kế App Icon 1024x1024 & Logo chính thức trên cả iPhone lẫn Band 9 Pro; (2) Sửa triệt để bộ đọc khóa NSKeyedArchiver + SQLite WAL cho thư mục Trên iPhone của tôi -> Mi Fitness kèm phản hồi tức thì; (3) Đại tu toàn bộ giao diện iOS phong cách Obsidian Titanium & Sapphire-Emerald hiện đại, biển báo tốc độ chuẩn Việt Nam và mô phỏng phần cứng Band 9 Pro trực quan."
+              --title "ProBandNav v2.2.0 (Tràn Màn Hình iPhone 14 Pro Max + Mở Thư Mục Mi Fitness UIKit Trực Tiếp)" \
+              --notes "Bản vá quan trọng ProBandNav v2.2.0: (1) Sửa triệt để lỗi XcodeGen ghi đè mất UILaunchScreen & quyền Bluetooth/Vị trí trong Info.plist — ứng dụng hiển thị tràn viền 100% đúng chuẩn độ phân giải iPhone 14 Pro Max / 15 Pro Max / 16 Pro Max; (2) Thay thế trình chọn tệp SwiftUI bị xung đột bằng bộ chọn UIKit trực tiếp (NativeDocumentPicker) giúp nút Chọn thư mục Mi Fitness và Tệp lẻ mở tức thì 100%, kèm hỗ trợ chia sẻ tệp trực tiếp từ app Tệp sang ProBandNav."
           else
-            gh release upload "$TAG" ios/ProBandNav-v2.1-unsigned.ipa --clobber
+            gh release upload "$TAG" ios/ProBandNav-v2.2-unsigned.ipa --clobber
           fi

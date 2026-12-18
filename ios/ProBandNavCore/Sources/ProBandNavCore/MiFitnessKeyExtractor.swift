@@ -57,14 +57,7 @@ public enum MiFitnessKeyExtractor {
             if scoped { selectedURL.stopAccessingSecurityScopedResource() }
         }
 
-        var coordinatedURL = selectedURL
-        var coordError: NSError?
-        let coordinator = NSFileCoordinator()
-        coordinator.coordinate(readingItemAt: selectedURL, options: [.withoutChanges], error: &coordError) { url in
-            coordinatedURL = url
-        }
-
-        let folderName = coordinatedURL.lastPathComponent
+        let folderName = selectedURL.lastPathComponent
         var orderedKeys: [DiscoveredBandKey] = []
         var seenHex = Set<String>()
         var scannedFiles = 0
@@ -75,7 +68,6 @@ public enum MiFitnessKeyExtractor {
             if seenHex.insert(item.hexKey).inserted {
                 orderedKeys.append(item)
             } else if let idx = orderedKeys.firstIndex(where: { $0.hexKey == item.hexKey }) {
-                // Upgrade generic device name to a specific Pro name if discovered later
                 if item.isProBand && !orderedKeys[idx].isProBand {
                     orderedKeys[idx] = item
                 }
@@ -84,19 +76,39 @@ public enum MiFitnessKeyExtractor {
 
         let fm = FileManager.default
         var isDir: ObjCBool = false
-        let exists = fm.fileExists(atPath: coordinatedURL.path, isDirectory: &isDir)
+        let exists = fm.fileExists(atPath: selectedURL.path, isDirectory: &isDir)
 
         var candidateFiles: [URL] = []
+        var topLevelNames: [String] = []
+
         if exists && !isDir.boolValue {
-            candidateFiles = [coordinatedURL]
+            candidateFiles = [selectedURL]
         } else {
+            if let topItems = try? fm.contentsOfDirectory(at: selectedURL, includingPropertiesForKeys: nil, options: []) {
+                topLevelNames = topItems.map(\.lastPathComponent).sorted()
+            }
             if let enumerator = fm.enumerator(
-                at: coordinatedURL,
-                includingPropertiesForKeys: [.isRegularFileKey],
+                at: selectedURL,
+                includingPropertiesForKeys: nil,
                 options: []
             ) {
                 while let next = enumerator.nextObject() as? URL {
                     candidateFiles.append(next)
+                }
+            }
+            // Fallback with NSFileCoordinator only if direct enumeration returned nothing
+            if candidateFiles.isEmpty {
+                var coordError: NSError?
+                let coordinator = NSFileCoordinator()
+                coordinator.coordinate(readingItemAt: selectedURL, options: [.withoutChanges], error: &coordError) { coordURL in
+                    if let topItems = try? fm.contentsOfDirectory(at: coordURL, includingPropertiesForKeys: nil, options: []) {
+                        topLevelNames = topItems.map(\.lastPathComponent).sorted()
+                    }
+                    if let enumerator = fm.enumerator(at: coordURL, includingPropertiesForKeys: nil, options: []) {
+                        while let next = enumerator.nextObject() as? URL {
+                            candidateFiles.append(next)
+                        }
+                    }
                 }
             }
         }
@@ -117,21 +129,23 @@ public enum MiFitnessKeyExtractor {
             for item in hits { appendKey(item) }
         }
 
-        // Pass 2: Scan YYKVStorage external `data/` blobs, `.log`, `.json`, `.plist`, `.txt` files
+        // Pass 2: Scan YYKVStorage external `data/` blobs, `.log`, `.json`, `.plist`, `.txt` (and any file under VirtualDevice_registerList)
         for fileURL in candidateFiles {
             let lname = fileURL.lastPathComponent.lowercased()
             if lname == "manifest.sqlite" || lname.hasSuffix("-wal") || lname.hasSuffix("-shm") {
                 continue
             }
             let parentName = fileURL.deletingLastPathComponent().lastPathComponent.lowercased()
+            let inRegList = fileURL.path.lowercased().contains("registerlist")
             let shouldInspect = parentName == "data"
-                || lname.contains("registerlist")
+                || inRegList
                 || lname.contains("xiaomifit")
                 || lname.contains("device")
                 || lname.hasSuffix(".log")
                 || lname.hasSuffix(".plist")
                 || lname.hasSuffix(".json")
                 || lname.hasSuffix(".txt")
+                || (candidateFiles.count == 1)
 
             guard shouldInspect else { continue }
             scannedFiles += 1
@@ -147,6 +161,7 @@ public enum MiFitnessKeyExtractor {
             return lhs.name < rhs.name
         }
 
+        let previewItems = topLevelNames.prefix(5).joined(separator: ", ")
         let message: String
         if let primary = sorted.first {
             if sorted.count == 1 {
@@ -155,12 +170,13 @@ public enum MiFitnessKeyExtractor {
                 message = "Đã tìm thấy \(sorted.count) khóa thiết bị (ưu tiên \(primary.name) • \(primary.maskedKey)) và lưu vào Keychain!"
             }
         } else if candidateFiles.isEmpty {
-            message = "Thư mục '\(folderName)' đang trống hoặc iOS chưa cấp quyền đọc. Hãy mở Mi Fitness đồng bộ vòng đeo 1 lần, sau đó chọn đúng: Trên iPhone của tôi → Mi Fitness → Mở."
+            message = "Không đọc được tệp nào trong '\(folderName)'. Hãy mở Mi Fitness đồng bộ Band 9 Pro 1 lần, rồi chọn đúng: Trên iPhone của tôi → chạm mở Mi Fitness → bấm Mở (góc trên phải)."
         } else if manifestsFound == 0 {
-            message = "Đã quét \(candidateFiles.count) tệp trong '\(folderName)' nhưng không thấy dữ liệu ghép đôi Mi Fitness (VirtualDevice_registerList). Hãy chắc chắn bạn chọn thư mục gốc 'Mi Fitness' trong 'Trên iPhone của tôi'."
+            let insideInfo = previewItems.isEmpty ? "" : " (Bên trong có: \(previewItems))"
+            message = "Đã quét \(candidateFiles.count) mục trong '\(folderName)'\(insideInfo) nhưng chưa thấy VirtualDevice_registerList/manifest.sqlite. Hãy chọn đúng thư mục gốc 'Mi Fitness' trong 'Trên iPhone của tôi'."
         } else {
             let detail = sqliteNotes.joined(separator: " • ")
-            message = "Đã đọc \(manifestsFound) cơ sở dữ liệu Mi Fitness (\(detail)) nhưng chưa có khóa encryptKey. Hãy mở app Mi Fitness, vuốt đồng bộ với Band 9 Pro 1 lần rồi thử lại."
+            message = "Đã đọc \(manifestsFound) cơ sở dữ liệu Mi Fitness (\(detail)) nhưng chưa thấy khóa encryptKey. Hãy mở app Mi Fitness đồng bộ với Band 9 Pro 1 lần rồi thử lại."
         }
 
         return KeyExtractionReport(

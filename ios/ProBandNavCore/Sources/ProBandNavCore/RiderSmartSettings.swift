@@ -2,10 +2,12 @@ import Foundation
 
 /// Controls how ProBandNav renders navigation & Vietnamese traffic alerts on Xiaomi Smart Band 9 Pro / 10 Pro / 11 Pro.
 public enum BandDisplayMode: String, Codable, Sendable, CaseIterable, Identifiable {
-    /// Tries 60Hz True-Black Vela `.rpk` mini-map when open on wrist, and automatically drives Native Global HyperOS HUD cards whenever `.rpk` is closed or unsupported by Global firmware.
+    /// Tries 60Hz True-Black Vela `.rpk` mini-map when open on wrist, and automatically drives Native Global HyperOS HUD cards whenever `.rpk` is closed.
     case hybridAuto = "hybrid_auto"
-    /// 100% Native Global HyperOS Notification/HUD cards (`Command{7,0}` + `Command{2,18}`), zero `.rpk` required, immune to Global firmware `.rpk` restrictions.
+    /// Native BLE V2 HyperOS Notification/HUD cards (`Command{7,0}` `notification(9).data(1)`), zero `.rpk` required.
     case nativeGlobalHudOnly = "native_global_hud"
+    /// Streams via Apple's kernel-level Bluetooth ANCS (`UNUserNotificationCenter`) — works even while Mi Fitness is open in the background!
+    case iosAncsUniversal = "ios_ancs_universal"
     /// Streams only to the 60Hz Vela `.rpk` mini-map over `@system.interconnect` (`Command{20,8}`).
     case rpkMiniMapOnly = "rpk_minimap_only"
 
@@ -14,18 +16,21 @@ public enum BandDisplayMode: String, Codable, Sendable, CaseIterable, Identifiab
     public var titleVi: String {
         switch self {
         case .hybridAuto:
-            return "Tự động Kép (Bản đồ RPK 60Hz + HUD Gốc Quốc Tế)"
+            return "Tự động Kép (Bản đồ RPK 60Hz + HUD BLE Gốc)"
         case .nativeGlobalHudOnly:
-            return "HUD Gốc Quốc Tế (Không cần RPK • Tương thích 100%)"
+            return "Chỉ HUD BLE V2 (Thẻ chữ Tiếng Việt trực tiếp)"
+        case .iosAncsUniversal:
+            return "Thông báo Hệ thống iOS ANCS (Chạy chung cả với Mi Fitness)"
         case .rpkMiniMapOnly:
-            return "Chỉ Bản đồ RPK 60Hz (Khi mở ProBand Map trên tay)"
+            return "Chỉ Bản đồ RPK 60Hz (Khi mở ProBand Map trên đồng hồ)"
         }
     }
 
     public var shortBadgeVi: String {
         switch self {
         case .hybridAuto: return "Tự động Kép"
-        case .nativeGlobalHudOnly: return "HUD Quốc Tế"
+        case .nativeGlobalHudOnly: return "HUD BLE V2"
+        case .iosAncsUniversal: return "ANCS iOS"
         case .rpkMiniMapOnly: return "Bản đồ RPK"
         }
     }
@@ -45,6 +50,7 @@ public struct RiderSmartSettings: Codable, Sendable, Equatable {
     public var speedToleranceKmh: Int = 3
     public var autoIntersectionZoom: Bool = true
     public var bandDisplayMode: BandDisplayMode = .hybridAuto
+    public var mirrorToIosAncsWhenRpkClosed: Bool = true
 
     public init() {}
 
@@ -61,6 +67,7 @@ public struct RiderSmartSettings: Codable, Sendable, Equatable {
         case speedToleranceKmh
         case autoIntersectionZoom
         case bandDisplayMode
+        case mirrorToIosAncsWhenRpkClosed
     }
 
     public init(from decoder: Decoder) throws {
@@ -77,6 +84,7 @@ public struct RiderSmartSettings: Codable, Sendable, Equatable {
         self.speedToleranceKmh = try c.decodeIfPresent(Int.self, forKey: .speedToleranceKmh) ?? 3
         self.autoIntersectionZoom = try c.decodeIfPresent(Bool.self, forKey: .autoIntersectionZoom) ?? true
         self.bandDisplayMode = try c.decodeIfPresent(BandDisplayMode.self, forKey: .bandDisplayMode) ?? .hybridAuto
+        self.mirrorToIosAncsWhenRpkClosed = try c.decodeIfPresent(Bool.self, forKey: .mirrorToIosAncsWhenRpkClosed) ?? true
     }
 
     public func toWireDict() -> [String: Any] {

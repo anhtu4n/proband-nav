@@ -3,7 +3,7 @@
     <!-- 1. Idle / Waiting for iPhone Screen -->
     <div class="idle-screen" if="{{ viewState === 'idle' }}">
       <image class="idle-logo" src="/common/v2icons/logo_v21.png" />
-      <text class="idle-title">ProBand Map 2.4</text>
+      <text class="idle-title">ProBand Map 2.5</text>
       <text class="idle-sub">{{ deviceModelLabel }} • Luôn sáng Eco</text>
 
       <div class="status-pill">
@@ -268,8 +268,8 @@ export default {
 
   onInit() {
     this._destroyed = false
-    this._helloAttempts = 0
     this._welcomed = false
+    this._probeInFlight = false
     this._motion = createMotionState()
     this._activeSceneId = ""
     this._pendingTransfer = null
@@ -288,8 +288,12 @@ export default {
     this.loadSavedSettings()
     this.detectBandInfo()
     this.cleanupOldSceneFiles()
-    this.setupInterconnect()
     this.startAdaptiveGovernor()
+  },
+
+  onReady() {
+    this.setupInterconnect()
+    this.probeConnectionReadyState()
   },
 
   onShow() {
@@ -297,8 +301,11 @@ export default {
     this.ensureAlwaysOnScreen()
     this._lastTouchAt = Date.now()
     this.applySmartBrightness()
+    if (!this._conn) {
+      this.setupInterconnect()
+    }
     if (!this._welcomed) {
-      this.sendHello()
+      this.probeConnectionReadyState()
     }
   },
 
@@ -309,6 +316,12 @@ export default {
     if (this._keepAwakeTimer) clearInterval(this._keepAwakeTimer)
     if (this._localPreviewTimer) clearInterval(this._localPreviewTimer)
     if (this._toastTimer) clearTimeout(this._toastTimer)
+    if (this._conn) {
+      this._conn.onopen = null
+      this._conn.onclose = null
+      this._conn.onerror = null
+      this._conn.onmessage = null
+    }
     try {
       brightness.setKeepScreenOn({ keepScreenOn: false })
     } catch (e) {}
@@ -482,6 +495,7 @@ export default {
   },
 
   setupInterconnect() {
+    if (this._conn || this._destroyed) return
     const self = this
     try {
       this._conn = interconnect.instance()
@@ -494,7 +508,7 @@ export default {
       if (self._destroyed) return
       self.bleConnected = true
       self.statusHeadline = "Đã kết nối iPhone"
-      self._helloAttempts = 0
+      self.probeConnectionReadyState()
       self.sendHello()
     }
 
@@ -502,14 +516,16 @@ export default {
       if (self._destroyed) return
       self.bleConnected = false
       self._welcomed = false
+      self._probeInFlight = false
       if (self.viewState === "idle") {
-        self.statusHeadline = "Mất kết nối iPhone"
+        self.statusHeadline = "Đang chờ kết nối iPhone..."
       }
     }
 
     this._conn.onerror = function () {
       if (self._destroyed) return
       self.bleConnected = false
+      self._probeInFlight = false
     }
 
     this._conn.onmessage = function (evt) {
@@ -519,14 +535,41 @@ export default {
       self.handleIncomingJson(payload)
     }
 
-    this.sendHello()
-    this._helloTimer = setInterval(function () {
-      if (self._destroyed) return
-      if (!self._welcomed && self._helloAttempts < 12) {
-        self._helloAttempts++
-        self.sendHello()
-      }
-    }, 1500)
+    if (!this._helloTimer) {
+      this._helloTimer = setInterval(function () {
+        if (self._destroyed) return
+        if (!self._welcomed) {
+          self.probeConnectionReadyState()
+        }
+      }, 2000)
+    }
+  },
+
+  probeConnectionReadyState() {
+    if (this._destroyed || !this._conn || this._probeInFlight) return
+    const self = this
+    this._probeInFlight = true
+    try {
+      this._conn.getReadyState({
+        success(res) {
+          self._probeInFlight = false
+          if (self._destroyed) return
+          if (res && res.status === 1) {
+            self.bleConnected = true
+            if (self.viewState === "idle" && !self._welcomed) {
+              self.statusHeadline = "Đã thấy iPhone • Đang đồng bộ..."
+            }
+            self.sendHello()
+          }
+        },
+        fail() {
+          self._probeInFlight = false
+        }
+      })
+    } catch (e) {
+      this._probeInFlight = false
+      this.sendHello()
+    }
   },
 
   sendEnvelope(payload) {
@@ -543,7 +586,7 @@ export default {
   sendHello() {
     this.sendEnvelope({
       t: "hello",
-      v: 4,
+      v: 5,
       pkg: "com.probandnav.map",
       w: this.screenWidthPx,
       h: this.screenHeightPx,

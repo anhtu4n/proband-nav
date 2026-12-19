@@ -358,43 +358,60 @@ final class ProtocolAndMapTests: XCTestCase {
         let notif = XiaomiWireProtocol.buildLiveNavigationNotification(
             title: "↱ 120m • Rẽ phải",
             body: "Đ. Nguyễn Huệ\n44/50 km/h • ETA 18:30",
+            subTitle: "44/50 km/h • ETA 18:30",
             date: fixedDate
         )
         let top = XiaomiWireProtocol.ProtoReader.parse(notif)
         XCTAssertEqual(top.first(where: { $0.number == 1 })?.varint, 7)
         XCTAssertEqual(top.first(where: { $0.number == 2 })?.varint, 0)
 
+        // Vela / HyperOS NotifyData sits directly under notification(9).data(1) with all 10 proto2 required fields
         let n9 = try XCTUnwrap(top.first(where: { $0.number == 9 })?.bytes)
-        let n3 = try XCTUnwrap(XiaomiWireProtocol.ProtoReader.parse(n9).first(where: { $0.number == 3 })?.bytes)
-        let n1 = try XCTUnwrap(XiaomiWireProtocol.ProtoReader.parse(n3).first(where: { $0.number == 1 })?.bytes)
-        let fields = XiaomiWireProtocol.ProtoReader.parse(n1)
+        let data1 = try XCTUnwrap(XiaomiWireProtocol.ProtoReader.parse(n9).first(where: { $0.number == 1 })?.bytes)
+        let fields = XiaomiWireProtocol.ProtoReader.parse(data1)
 
+        let appId = fields.first(where: { $0.number == 1 })?.bytes.flatMap { String(data: $0, encoding: .utf8) }
         let appName = fields.first(where: { $0.number == 2 })?.bytes.flatMap { String(data: $0, encoding: .utf8) }
         let title = fields.first(where: { $0.number == 3 })?.bytes.flatMap { String(data: $0, encoding: .utf8) }
+        let subTitle = fields.first(where: { $0.number == 4 })?.bytes.flatMap { String(data: $0, encoding: .utf8) }
         let ts = fields.first(where: { $0.number == 6 })?.bytes.flatMap { String(data: $0, encoding: .utf8) }
         let uid = fields.first(where: { $0.number == 7 })?.varint
+        let appGroup = fields.first(where: { $0.number == 9 })?.bytes.flatMap { String(data: $0, encoding: .utf8) }
+        let callNumber = fields.first(where: { $0.number == 10 })?.bytes.flatMap { String(data: $0, encoding: .utf8) }
         let key = fields.first(where: { $0.number == 12 })?.bytes.flatMap { String(data: $0, encoding: .utf8) }
 
+        XCTAssertEqual(appId, "moe.astralsight.astrobox.plugin.probandnav")
         XCTAssertEqual(appName, "ProBandNav")
         XCTAssertEqual(title, "↱ 120m • Rẽ phải")
+        XCTAssertEqual(subTitle, "44/50 km/h • ETA 18:30")
         XCTAssertEqual(ts?.count, 15) // yyyyMMdd'T'HHmmss (always 15 chars in 24h POSIX)
+        XCTAssertTrue(ts?.contains("T") == true)
         XCTAssertEqual(uid, UInt64(XiaomiWireProtocol.liveNavigationNotificationId))
-        XCTAssertEqual(key, "0|com.probandnav.map|7701|null|12345")
+        XCTAssertEqual(appGroup, "probandnav")
+        XCTAssertEqual(callNumber, "") // proto2 required call_number MUST be serialized on wire even when empty!
+        XCTAssertEqual(key, "probandnav:7701")
 
+        // Verify Command 7/1 REMOVE_NOTIFY uses notification(9).id(2) with required app_group=3
         let dismiss = XiaomiWireProtocol.buildDismissNavigationNotification()
         let dTop = XiaomiWireProtocol.ProtoReader.parse(dismiss)
         XCTAssertEqual(dTop.first(where: { $0.number == 1 })?.varint, 7)
         XCTAssertEqual(dTop.first(where: { $0.number == 2 })?.varint, 1)
+        let dn9 = try XCTUnwrap(dTop.first(where: { $0.number == 9 })?.bytes)
+        let id2 = try XCTUnwrap(XiaomiWireProtocol.ProtoReader.parse(dn9).first(where: { $0.number == 2 })?.bytes)
+        let idFields = XiaomiWireProtocol.ProtoReader.parse(id2)
+        XCTAssertEqual(idFields.first(where: { $0.number == 3 })?.bytes.flatMap { String(data: $0, encoding: .utf8) }, "probandnav")
 
-        let vibStart = XiaomiWireProtocol.buildFindBandVibrate(start: true)
-        let vTop = XiaomiWireProtocol.ProtoReader.parse(vibStart)
-        XCTAssertEqual(vTop.first(where: { $0.number == 1 })?.varint, 2)
-        XCTAssertEqual(vTop.first(where: { $0.number == 2 })?.varint, 18)
+        // Verify Command 7/7 SET_AUTO_SCREEN
+        let wakeCmd = XiaomiWireProtocol.buildSetNotificationWakeScreen(enabled: true)
+        let wTop = XiaomiWireProtocol.ProtoReader.parse(wakeCmd)
+        XCTAssertEqual(wTop.first(where: { $0.number == 1 })?.varint, 7)
+        XCTAssertEqual(wTop.first(where: { $0.number == 2 })?.varint, 7)
 
-        // Legacy v2.3 JSON without `bandDisplayMode` must decode cleanly to `.hybridAuto`
+        // Legacy v2.3 JSON without `bandDisplayMode` must decode cleanly to `.hybridAuto` & `mirrorToIosAncsWhenRpkClosed = true`
         let legacyJson = #"{"masterVibrate":true,"speedToleranceKmh":4}"#.data(using: .utf8)!
         let decodedSettings = try JSONDecoder().decode(RiderSmartSettings.self, from: legacyJson)
         XCTAssertEqual(decodedSettings.bandDisplayMode, .hybridAuto)
+        XCTAssertEqual(decodedSettings.mirrorToIosAncsWhenRpkClosed, true)
         XCTAssertEqual(decodedSettings.speedToleranceKmh, 4)
     }
 }

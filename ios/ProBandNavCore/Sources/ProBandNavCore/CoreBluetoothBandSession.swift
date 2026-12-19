@@ -5,12 +5,12 @@ import CoreBluetooth
 /// Manages the direct iPhone CoreBluetooth BLE V2 (`FE95` -> `005E` RX / `005F` TX) connection
 /// to Xiaomi Smart Band 9 Pro / 10 Pro / 11 Pro (both Global and CN firmwares), including:
 /// 1. Zero-re-pairing pickup via `retrieveConnectedPeripherals(withServices: [FE95])`
-/// 2. `miwear-auth` encrypted session handshake (`device_type = iOS`)
-/// 3. Global-safe over-the-air installation (`chunkSize - 6`, 244B MTU cap, NACK retransmission) & `hap://` launch of `com.probandnav.map.rpk`
-/// 4. Dual-Engine Navigation Delivery:
-///    - Engine A: 60Hz `480x480` True-Black rotating OSM Dark Mini-Map over `@system.interconnect` (`Command{20,8}`) with cold-launch replay
-///    - Engine B: 100% Universal Native Global HyperOS HUD Cards (`Command{7,0}` + `Command{7,1}` + `Command{2,18}`) requiring zero `.rpk`
-/// 5. Clean disconnect so official Mi Fitness immediately resumes normal health sync
+/// 2. `miwear-auth` encrypted session handshake (`device_type = iOS`) + self-healing recovery if Mi Fitness wakes in background
+/// 3. Global-safe over-the-air installation (`<= 2048B` slices, `chunkSize - 6`, 244B ATT MTU cap) & `hap://` launch of `com.probandnav.map.rpk`
+/// 4. Triple-Engine Navigation Delivery:
+///    - Engine A: 60Hz `480x480` True-Black rotating OSM Dark Mini-Map over `@system.interconnect` (`20/6` `getReadyState` <-> `20/7` <-> `20/8`)
+///    - Engine B: Vela `proto2`-compliant Native BLE V2 HUD Cards (`Command{7,0}` `notification(9).data(1)` + `Command{7,7}` screen wake)
+///    - Engine C: Optional/Automatic iOS System Bluetooth ANCS Local Notification mirror (`UNUserNotificationCenter`)
 @MainActor
 public final class CoreBluetoothBandSession: NSObject, ObservableObject {
 
@@ -35,6 +35,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
     @Published public private(set) var rpkInstallProgress: Double = 0.0
     @Published public private(set) var bandAppReady: Bool = false
     @Published public private(set) var rpkGlobalFallbackActive: Bool = false
+    @Published public private(set) var miFitnessBackgroundWarning: Bool = false
     @Published public private(set) var activeEngineBadge: String = "Tự động Kép"
     @Published public private(set) var diagnosticLog: [String] = []
 
@@ -51,6 +52,9 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
     public var onBandPinCameraCommand: (() -> Void)?
     public var onBandSettingsChanged: ((RiderSmartSettings) -> Void)?
     public var onSceneConfirmed: ((String) -> Void)?
+    /// Invoked whenever an iOS kernel Bluetooth ANCS local notification should mirror or deliver a navigation HUD card.
+    public var onDeliverIosAncsHudCard: ((_ title: String, _ subtitle: String, _ body: String, _ playSound: Bool) -> Void)?
+    public var onDismissIosAncsHudCard: (() -> Void)?
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
@@ -65,6 +69,11 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
     private var txSeq: UInt8 = 0
     private var lastAckedSeq: UInt8 = 0
     private let reassembler = XiaomiWireProtocol.FrameReassembler()
+
+    // Mi Fitness background collision & stale-key recovery state
+    private var corruptedDecryptStreak: Int = 0
+    private var collisionTimestamps: [Date] = []
+    private var autoReauthTask: Task<Void, Never>?
 
     // Outbound BLE write queue (capped at 244 bytes per ATT write & respects canSendWriteWithoutResponse)
     private var writeSlices: [Data] = []
@@ -89,6 +98,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         heading: Double
     )?
     private var cachedPoseForReplay: [String: Any]?
+    private var cachedHudForReplay: (title: String, subTitle: String, body: String)?
     private var hybridFallbackTask: Task<Void, Never>?
 
     // Smart Event-Driven Native Global HUD deduplication state
@@ -148,10 +158,13 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             appendDiag("✕ Chưa có AuthKey 32 ký tự hex hợp lệ")
             return
         }
+        autoReauthTask?.cancel()
         self.authKeyData = first.data
         self.candidateAuthKeys = parsed
         self.sessionKeys = nil
         self.txSeq = 0
+        self.corruptedDecryptStreak = 0
+        self.miFitnessBackgroundWarning = false
         self.bandAppReady = false
         self.recentOutboundDataFrames.removeAll()
         self.phase = .searching
@@ -168,6 +181,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         rpkUploadTask?.cancel()
         rpkHandshakeWatchdogTask?.cancel()
         hybridFallbackTask?.cancel()
+        autoReauthTask?.cancel()
 
         if sessionKeys != nil {
             sendStopNavigation()
@@ -190,56 +204,62 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         resetSessionState(message: "Đã ngắt kết nối sạch — Mi Fitness có thể đồng bộ lại bình thường")
     }
 
-    // MARK: - 1-Tap Hardware Verification (Vibrates & Shows Vietnamese Navigation Card Immediately)
+    // MARK: - 1-Tap Hardware Verification (Pure Proto2 7/0 Card + Optional ANCS, NO 2/18 Circle-Dot Screen!)
 
     public func sendHardwareTestPulse() {
-        guard sessionKeys != nil else {
-            statusMessage = "Hãy bấm 'Kết nối Band 9 Pro' ở Bước 2 trước khi thử Rung & Hiển thị"
-            appendDiag("✕ Chưa kết nối BLE V2 nên chưa gửi lệnh Test")
+        let testTitle = "↱ 120m • Rẽ phải"
+        let testSub = "44/50 km/h • Phạt nguội 300m"
+        let testBody = "Đ. Nguyễn Huệ (Test ProBandNav 2.5)\nKết nối Band 9 Pro hoàn tất!"
+
+        if currentSettings.bandDisplayMode == .iosAncsUniversal {
+            onDeliverIosAncsHudCard?(testTitle, testSub, testBody, currentSettings.masterVibrate)
+            appendDiag("→ TEST ANCS: Đã phát thông báo dẫn đường qua Apple Bluetooth ANCS")
+            statusMessage = "Đã phát Thẻ dẫn đường Tiếng Việt qua ANCS iOS — hãy nhìn lên màn hình đồng hồ!"
             return
         }
 
-        appendDiag("→ TEST: Gửi thẻ HUD Tiếng Việt (7/0) + Rung phần cứng (2/18)")
+        guard sessionKeys != nil else {
+            if currentSettings.mirrorToIosAncsWhenRpkClosed {
+                onDeliverIosAncsHudCard?(testTitle, testSub, testBody, currentSettings.masterVibrate)
+                appendDiag("→ BLE chưa nối • Đã phát thử qua Thông báo ANCS iOS")
+                statusMessage = "BLE chưa kết nối nên đã phát thử qua Thông báo ANCS iOS (hoặc bấm Kết nối ở Bước 2)"
+            } else {
+                statusMessage = "Hãy bấm 'Kết nối Band 9 Pro' ở Bước 2 trước khi bấm Test"
+            }
+            return
+        }
+
+        appendDiag("→ TEST 7/0: Gửi NotifyData proto2 chuẩn Vela (không gọi 2/18 chấm tròn)")
+        sendEncryptedCommand(XiaomiWireProtocol.buildSetNotificationWakeScreen(enabled: true))
         let testNotif = XiaomiWireProtocol.buildLiveNavigationNotification(
-            title: "↱ 120m • Rẽ phải",
-            body: "Đ. Nguyễn Huệ (Test ProBandNav 2.4)\n🚨 Phạt nguội 330m & Đèn GT sẵn sàng!",
+            title: testTitle,
+            body: "\(testSub)\n\(testBody)",
+            subTitle: testSub,
             appName: "ProBandNav"
         )
         sendEncryptedCommand(testNotif)
 
-        if currentSettings.masterVibrate {
-            pulseWristHardwareVibration(durationMs: 520)
+        if currentSettings.mirrorToIosAncsWhenRpkClosed && !bandAppReady {
+            onDeliverIosAncsHudCard?(testTitle, testSub, testBody, false)
         }
 
         if !rpkFingerprint.isEmpty {
-            launchMapAppOnWrist()
+            sendEncryptedCommand(
+                XiaomiWireProtocol.buildPhoneAppStatus(
+                    packageName: XiaomiWireProtocol.targetRpkPackage,
+                    fingerprint: rpkFingerprint,
+                    connected: true
+                )
+            )
             sendInterconnectJSON(["t": "test.ping"])
         }
 
-        statusMessage = "Đã gửi tín hiệu Rung & Thẻ dẫn đường Tiếng Việt sang Band 9 Pro — hãy nhìn màn hình đồng hồ!"
+        statusMessage = "Đã gửi Thẻ dẫn đường Tiếng Việt sang Band 9 Pro (không bị nháy tắt chấm tròn) — hãy nhìn màn hình đồng hồ!"
     }
 
-    private func pulseWristHardwareVibration(durationMs: UInt64, doublePulse: Bool = false) {
-        guard sessionKeys != nil else { return }
-        sendEncryptedCommand(XiaomiWireProtocol.buildFindBandVibrate(start: true))
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: durationMs * 1_000_000)
-            guard let self, self.sessionKeys != nil else { return }
-            self.sendEncryptedCommand(XiaomiWireProtocol.buildFindBandVibrate(start: false))
-            if doublePulse {
-                try? await Task.sleep(nanoseconds: 190_000_000)
-                guard self.sessionKeys != nil else { return }
-                self.sendEncryptedCommand(XiaomiWireProtocol.buildFindBandVibrate(start: true))
-                try? await Task.sleep(nanoseconds: 240_000_000)
-                guard self.sessionKeys != nil else { return }
-                self.sendEncryptedCommand(XiaomiWireProtocol.buildFindBandVibrate(start: false))
-            }
-        }
-    }
+    // MARK: - One-Tap RPK Installation over BLE V2 (2048B Safe Pacing)
 
-    // MARK: - One-Tap RPK Installation over BLE V2 (Global-Safe)
-
-    public func installBundledRpk(_ rpkData: Data, versionCode: UInt32 = 4) {
+    public func installBundledRpk(_ rpkData: Data, versionCode: UInt32 = 5) {
         guard sessionKeys != nil else {
             statusMessage = "Cần kết nối vòng đeo ở Bước 2 trước khi cài đặt ứng dụng"
             return
@@ -254,7 +274,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         self.rpkGlobalFallbackActive = false
         self.rpkInstallProgress = 0.03
         self.phase = .installingRpk
-        self.statusMessage = "Đang yêu cầu Band 9 Pro cấp phát bộ nhớ cho ProBand Map 2.4..."
+        self.statusMessage = "Đang yêu cầu Band 9 Pro cấp phát bộ nhớ cho ProBand Map 2.5..."
         appendDiag("→ 20/1 Yêu cầu cài RPK v\(versionCode) (\(rpkData.count) bytes)")
 
         let prep = XiaomiWireProtocol.buildRpkInstallPrepare(
@@ -270,19 +290,27 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             self.rpkGlobalFallbackActive = true
             self.phase = .ready
             self.rpkInstallProgress = 0
-            self.activeEngineBadge = "HUD Gốc Quốc Tế"
-            self.appendDiag("! Quá thời gian chờ 20/1 — Firmware Quốc tế khoá cổng RPK, tự chuyển sang HUD Gốc Quốc Tế")
-            self.statusMessage = "Firmware Quốc tế trên vòng không phản hồi cổng RPK — Đã tự động bật chế độ HUD Dẫn Đường Gốc Quốc Tế (dùng dẫn đường ngay không cần cài RPK)!"
+            self.updateActiveEngineBadge()
+            self.appendDiag("! Quá thời gian chờ 20/1 — Tự chuyển sang HUD Tiếng Việt trực tiếp")
+            self.statusMessage = "Band không phản hồi cổng RPK (hãy kiểm tra đã đóng hẳn Mi Fitness chưa) — Đã tự bật HUD Dẫn Đường Tiếng Việt trực tiếp!"
         }
     }
 
     public func launchMapAppOnWrist() {
         guard sessionKeys != nil else { return }
         guard !rpkFingerprint.isEmpty else {
-            appendDiag("→ 20/0 Truy vấn danh sách RPK để lấy chữ ký mở app")
+            appendDiag("→ 20/0 Truy vấn danh sách RPK để lấy chữ ký")
             sendEncryptedCommand(XiaomiWireProtocol.buildSimpleCommand(type: 20, subtype: 0))
             return
         }
+        // Proactively announce phone status = CONNECTED (20/7) before & after launching 20/4
+        let online = XiaomiWireProtocol.buildPhoneAppStatus(
+            packageName: XiaomiWireProtocol.targetRpkPackage,
+            fingerprint: rpkFingerprint,
+            connected: true
+        )
+        sendEncryptedCommand(online)
+
         appendDiag("→ 20/4 Mở hap://app/\(XiaomiWireProtocol.targetRpkPackage)/pages/index")
         let launch = XiaomiWireProtocol.buildRpkLaunch(
             packageName: XiaomiWireProtocol.targetRpkPackage,
@@ -303,21 +331,24 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
     }
 
     public func sendRerouteAlert() {
-        guard sessionKeys != nil else { return }
-        if !rpkFingerprint.isEmpty && currentSettings.bandDisplayMode != .nativeGlobalHudOnly {
+        if sessionKeys != nil, !rpkFingerprint.isEmpty,
+           currentSettings.bandDisplayMode != .nativeGlobalHudOnly,
+           currentSettings.bandDisplayMode != .iosAncsUniversal {
             sendInterconnectJSON(["t": "reroute"])
         }
         if shouldUseNativeHud {
             pushNativeHudCard(
                 title: "🔄 Đang tính lại lộ trình...",
-                body: "Bạn vừa rẽ lệch hướng cũ — ProBandNav đang cập nhật đường mới"
+                subTitle: "Bạn vừa rẽ sang hướng mới",
+                body: "ProBandNav đang cập nhật đường đi mới cho bạn",
+                urgentSound: false
             )
         }
     }
 
     private var shouldUseNativeHud: Bool {
         switch currentSettings.bandDisplayMode {
-        case .nativeGlobalHudOnly:
+        case .nativeGlobalHudOnly, .iosAncsUniversal:
             return true
         case .rpkMiniMapOnly:
             return false
@@ -329,15 +360,17 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
     private func updateActiveEngineBadge() {
         switch currentSettings.bandDisplayMode {
         case .nativeGlobalHudOnly:
-            activeEngineBadge = "HUD Gốc Quốc Tế"
+            activeEngineBadge = "HUD BLE V2"
+        case .iosAncsUniversal:
+            activeEngineBadge = "ANCS iOS"
         case .rpkMiniMapOnly:
-            activeEngineBadge = bandAppReady ? "Bản đồ RPK 60Hz" : "Chờ mở RPK trên tay"
+            activeEngineBadge = bandAppReady ? "Bản đồ RPK 60Hz" : "Mở ProBand Map trên tay"
         case .hybridAuto:
-            activeEngineBadge = bandAppReady ? "Bản đồ RPK 60Hz" : "HUD Gốc Quốc Tế"
+            activeEngineBadge = bandAppReady ? "Bản đồ RPK 60Hz" : "HUD Kép Tự Động"
         }
     }
 
-    // MARK: - Dual-Engine Navigation Start, Pose & Scene Streaming
+    // MARK: - Triple-Engine Navigation Start, Pose & Scene Streaming
 
     public func beginNavigationOnBand(
         destinationTitle: String,
@@ -351,48 +384,57 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         isActivelyNavigating = true
         resetNativeHudDeduplication()
         hybridFallbackTask?.cancel()
-
-        guard sessionKeys != nil else {
-            appendDiag("! Bắt đầu dẫn đường khi BLE chưa kết nối")
-            return
-        }
-
-        phase = .streamingMap
         updateActiveEngineBadge()
-
-        let mode = currentSettings.bandDisplayMode
-        if mode != .nativeGlobalHudOnly {
-            launchMapAppOnWrist()
-        }
 
         let (arrow, label) = XiaomiWireProtocol.maneuverArrowAndLabelVi(for: firstManeuver)
         let distStr = XiaomiWireProtocol.formatCompactDistanceVi(firstDistanceMeters)
         let remStr = XiaomiWireProtocol.formatCompactDistanceVi(remainingMeters)
         let cleanRoad = firstRoadName.isEmpty ? destinationTitle : firstRoadName
         let initialTitle = "\(arrow) \(distStr) • \(label)"
-        let initialBody = "\(cleanRoad)\nGiới hạn \(speedLimit) km/h • Còn \(remStr) • ETA \(eta)"
+        let initialSub = "Giới hạn \(speedLimit) km/h • Còn \(remStr) • ETA \(eta)"
+        let initialBody = cleanRoad
+        self.cachedHudForReplay = (initialTitle, initialSub, initialBody)
 
-        if mode == .nativeGlobalHudOnly || (!isRpkInstalled || rpkGlobalFallbackActive) && mode == .hybridAuto {
-            appendDiag("→ 7/0 Khởi chạy ngay HUD Gốc Quốc Tế tới \(destinationTitle)")
+        let mode = currentSettings.bandDisplayMode
+
+        // Pure iOS ANCS Mode (works even without BLE V2 session or alongside Mi Fitness!)
+        if mode == .iosAncsUniversal {
             lastHudStepKey = "\(firstManeuver)|\(cleanRoad)"
             lastHudDistanceMeters = firstDistanceMeters
-            pushNativeHudCard(title: initialTitle, body: initialBody)
-            if currentSettings.masterVibrate {
-                pulseWristHardwareVibration(durationMs: 360)
-            }
+            onDeliverIosAncsHudCard?(initialTitle, initialSub, initialBody, currentSettings.masterVibrate)
+            appendDiag("→ ANCS: Phát thẻ bắt đầu lộ trình tới \(destinationTitle)")
+            return
+        }
+
+        guard sessionKeys != nil else {
+            appendDiag("! BLE V2 chưa mở — phát lộ trình qua Thông báo ANCS iOS dự phòng")
+            lastHudStepKey = "\(firstManeuver)|\(cleanRoad)"
+            lastHudDistanceMeters = firstDistanceMeters
+            onDeliverIosAncsHudCard?(initialTitle, initialSub, initialBody, currentSettings.masterVibrate)
+            return
+        }
+
+        phase = .streamingMap
+
+        if mode != .nativeGlobalHudOnly {
+            launchMapAppOnWrist()
+        }
+
+        if mode == .nativeGlobalHudOnly || (!isRpkInstalled || rpkGlobalFallbackActive) && mode == .hybridAuto {
+            appendDiag("→ 7/0 Khởi chạy ngay HUD Tiếng Việt tới \(destinationTitle)")
+            lastHudStepKey = "\(firstManeuver)|\(cleanRoad)"
+            lastHudDistanceMeters = firstDistanceMeters
+            pushNativeHudCard(title: initialTitle, subTitle: initialSub, body: initialBody, urgentSound: true)
         } else if mode == .hybridAuto && !bandAppReady {
-            // Give Vela 1.35s to boot the RPK from Command 20/4; if RPK doesn't open on wrist, fire Native Global HUD automatically!
+            // Give Vela 1.3s to boot RPK if screen is unlocked; if user hasn't opened RPK on wrist, fire Native HUD immediately!
             hybridFallbackTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_350_000_000)
-                guard let self, self.isActivelyNavigating, !self.bandAppReady, self.sessionKeys != nil else { return }
-                self.appendDiag("→ RPK chưa mở trên tay sau 1.3s — Tự động phát HUD Gốc Quốc Tế!")
+                try? await Task.sleep(nanoseconds: 1_300_000_000)
+                guard let self, self.isActivelyNavigating, !self.bandAppReady else { return }
+                self.appendDiag("→ RPK chưa mở trên mặt đồng hồ — Tự động đẩy thẻ HUD Tiếng Việt!")
                 self.updateActiveEngineBadge()
                 self.lastHudStepKey = "\(firstManeuver)|\(cleanRoad)"
                 self.lastHudDistanceMeters = firstDistanceMeters
-                self.pushNativeHudCard(title: initialTitle, body: initialBody)
-                if self.currentSettings.masterVibrate {
-                    self.pulseWristHardwareVibration(durationMs: 360)
-                }
+                self.pushNativeHudCard(title: initialTitle, subTitle: initialSub, body: initialBody, urgentSound: true)
             }
         }
     }
@@ -443,15 +485,16 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         }
         self.cachedPoseForReplay = payload
 
-        guard sessionKeys != nil else { return }
-
-        // Engine A: 60Hz Vela RPK Interconnect stream
-        if !rpkFingerprint.isEmpty && currentSettings.bandDisplayMode != .nativeGlobalHudOnly {
+        // Engine A: 60Hz Vela RPK Interconnect stream (when BLE V2 & RPK ready)
+        if sessionKeys != nil,
+           !rpkFingerprint.isEmpty,
+           currentSettings.bandDisplayMode != .nativeGlobalHudOnly,
+           currentSettings.bandDisplayMode != .iosAncsUniversal {
             sendInterconnectJSON(payload)
             pumpNextSceneEnvelopeBatch(maxCount: 2)
         }
 
-        // Engine B: Smart Event-Driven Native Global Band 9 Pro HUD
+        // Engine B & C: Smart Event-Driven Native BLE V2 7/0 + iOS Bluetooth ANCS HUD
         if shouldUseNativeHud {
             evaluateAndPushNativeHudIfNeeded(
                 speedKmh: speedKmh,
@@ -482,7 +525,8 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         updateActiveEngineBadge()
 
         guard !rpkFingerprint.isEmpty,
-              currentSettings.bandDisplayMode != .nativeGlobalHudOnly else {
+              currentSettings.bandDisplayMode != .nativeGlobalHudOnly,
+              currentSettings.bandDisplayMode != .iosAncsUniversal else {
             return
         }
 
@@ -511,7 +555,6 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             "mpp": scene.metersPerPixel
         ])
 
-        // 540 raw bytes -> 720 Base64 chars -> well below 1,024-byte Vela interconnect envelope ceiling
         let rawChunkSize = 540
         var offset = 0
         while offset < scene.pngData.count {
@@ -544,7 +587,9 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         pendingSceneEnvelopes.removeAll()
         cachedSceneForReplay = nil
         cachedPoseForReplay = nil
+        cachedHudForReplay = nil
         resetNativeHudDeduplication()
+        onDismissIosAncsHudCard?()
 
         guard sessionKeys != nil else { return }
         if !rpkFingerprint.isEmpty {
@@ -554,7 +599,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         if phase == .streamingMap {
             phase = .ready
         }
-        appendDiag("→ Dừng dẫn đường & xoá thẻ HUD 7701 trên Band")
+        appendDiag("→ Dừng dẫn đường & xoá thẻ HUD trên Band")
     }
 
     // MARK: - Smart Event-Driven Native Global HUD Planner
@@ -571,15 +616,32 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         didSendArriveHud = false
     }
 
-    private func pushNativeHudCard(title: String, body: String) {
-        guard sessionKeys != nil else { return }
+    private func pushNativeHudCard(title: String, subTitle: String, body: String, urgentSound: Bool) {
         lastNativeHudSentAt = Date()
-        let packet = XiaomiWireProtocol.buildLiveNavigationNotification(
-            title: title,
-            body: body,
-            appName: "ProBandNav"
-        )
-        sendEncryptedCommand(packet)
+        cachedHudForReplay = (title, subTitle, body)
+
+        let mode = currentSettings.bandDisplayMode
+        if mode == .iosAncsUniversal {
+            onDeliverIosAncsHudCard?(title, subTitle, body, urgentSound && currentSettings.masterVibrate)
+            return
+        }
+
+        if sessionKeys != nil {
+            let fullText = subTitle.isEmpty ? body : "\(body)\n\(subTitle)"
+            let packet = XiaomiWireProtocol.buildLiveNavigationNotification(
+                title: title,
+                body: fullText,
+                subTitle: subTitle,
+                appName: "ProBandNav"
+            )
+            sendEncryptedCommand(packet)
+        }
+
+        // Also mirror over iOS Bluetooth ANCS when enabled or if BLE V2 session is temporarily offline
+        if currentSettings.mirrorToIosAncsWhenRpkClosed || sessionKeys == nil {
+            let playAncsSound = (sessionKeys == nil) && urgentSound && currentSettings.masterVibrate
+            onDeliverIosAncsHudCard?(title, subTitle, body, playAncsSound)
+        }
     }
 
     private func evaluateAndPushNativeHudIfNeeded(
@@ -608,14 +670,13 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             let cid = cameraId ?? "cam-\(Int(camD / 120))"
             if cid != lastHudCamId && sinceLast >= 1.2 {
                 lastHudCamId = cid
-                appendDiag("→ 7/0 Cảnh báo PHẠT NGUỘI \(Int(camD))m")
+                appendDiag("→ HUD Cảnh báo PHẠT NGUỘI \(Int(camD))m")
                 pushNativeHudCard(
                     title: "🚨 PHẠT NGUỘI \(Int(camD.rounded()))m",
-                    body: "Tốc độ: \(spd)/\(speedLimit) km/h\n\(arrow) \(turnDistStr): \(cleanRoad)"
+                    subTitle: "Tốc độ: \(spd)/\(speedLimit) km/h",
+                    body: "\(arrow) \(turnDistStr): \(cleanRoad)",
+                    urgentSound: currentSettings.vibrateCamera
                 )
-                if currentSettings.masterVibrate && currentSettings.vibrateCamera {
-                    pulseWristHardwareVibration(durationMs: 420, doublePulse: true)
-                }
                 return
             }
         }
@@ -625,10 +686,12 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             let tid = trafficLightId ?? "tl-\(Int(tlD / 90))"
             if tid != lastHudLightId && sinceLast >= 2.0 {
                 lastHudLightId = tid
-                appendDiag("→ 7/0 Cảnh báo ĐÈN GIAO THÔNG \(Int(tlD))m")
+                appendDiag("→ HUD Cảnh báo ĐÈN GIAO THÔNG \(Int(tlD))m")
                 pushNativeHudCard(
                     title: "🚦 ĐÈN GT \(Int(tlD.rounded()))m • \(arrow) \(turnDistStr)",
-                    body: "\(cleanRoad)\n\(spd)/\(speedLimit) km/h • Còn \(remStr) • ETA \(eta)"
+                    subTitle: "\(spd)/\(speedLimit) km/h • Còn \(remStr) • ETA \(eta)",
+                    body: cleanRoad,
+                    urgentSound: currentSettings.vibrateTrafficLight
                 )
                 return
             }
@@ -638,14 +701,13 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         if speedLimit > 0 && spd > speedLimit + currentSettings.speedToleranceKmh {
             if now.timeIntervalSince(lastHudOverspeedAt) >= 18.0 && sinceLast >= 2.0 {
                 lastHudOverspeedAt = now
-                appendDiag("→ 7/0 Cảnh báo QUÁ TỐC ĐỘ \(spd)/\(speedLimit)")
+                appendDiag("→ HUD Cảnh báo QUÁ TỐC ĐỘ \(spd)/\(speedLimit)")
                 pushNativeHudCard(
                     title: "⚠️ QUÁ TỐC \(spd)/\(speedLimit) km/h",
-                    body: "Giảm tốc độ! \(arrow) \(turnDistStr): \(cleanRoad)\nCòn \(remStr) • ETA \(eta)"
+                    subTitle: "Giảm tốc độ! Còn \(remStr) • ETA \(eta)",
+                    body: "\(arrow) \(turnDistStr): \(cleanRoad)",
+                    urgentSound: currentSettings.vibrateSpeed
                 )
-                if currentSettings.masterVibrate && currentSettings.vibrateSpeed {
-                    pulseWristHardwareVibration(durationMs: 450)
-                }
                 return
             }
         }
@@ -654,10 +716,12 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         if maneuver == "arrive" {
             if !didSendArriveHud && sinceLast >= 1.5 {
                 didSendArriveHud = true
-                appendDiag("→ 7/0 Thông báo ĐÃ TỚI ĐÍCH")
+                appendDiag("→ HUD Thông báo ĐÃ TỚI ĐÍCH")
                 pushNativeHudCard(
                     title: "🏁 Đã tới điểm đến!",
-                    body: "\(cleanRoad)\nHoàn thành chuyến đi an toàn"
+                    subTitle: "Hoàn thành chuyến đi an toàn",
+                    body: cleanRoad,
+                    urgentSound: true
                 )
             }
             return
@@ -677,6 +741,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             lastPrepHudStepKey = stepKey
             lastHudStepKey = stepKey
             shouldPushTurn = true
+            urgentTurnBuzz = true
         } else if stepKey != lastHudStepKey && sinceLast >= 3.5 {
             lastHudStepKey = stepKey
             shouldPushTurn = true
@@ -688,11 +753,10 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             lastHudDistanceMeters = distanceMeters
             pushNativeHudCard(
                 title: "\(arrow) \(turnDistStr) • \(label)",
-                body: "\(cleanRoad)\n\(spd)/\(speedLimit) km/h • Còn \(remStr) • ETA \(eta)"
+                subTitle: "\(spd)/\(speedLimit) km/h • Còn \(remStr) • ETA \(eta)",
+                body: cleanRoad,
+                urgentSound: urgentTurnBuzz && currentSettings.vibrateTurns
             )
-            if urgentTurnBuzz && currentSettings.masterVibrate && currentSettings.vibrateTurns {
-                pulseWristHardwareVibration(durationMs: 300)
-            }
         }
     }
 
@@ -705,9 +769,44 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         }
         if !pendingSceneEnvelopes.isEmpty {
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 35_000_000) // 35ms pacing window
+                try? await Task.sleep(nanoseconds: 35_000_000)
                 self?.pumpNextSceneEnvelopeBatch(maxCount: 4)
             }
+        }
+    }
+
+    // MARK: - Self-Healing Session Recovery When Mi Fitness Collides in Background
+
+    private func scheduleSelfHealingReauth(reason: String) {
+        guard autoReauthTask == nil, peripheral != nil, authKeyData != nil || !candidateAuthKeys.isEmpty else {
+            return
+        }
+        let now = Date()
+        collisionTimestamps = collisionTimestamps.filter { now.timeIntervalSince($0) < 25.0 }
+        collisionTimestamps.append(now)
+        if collisionTimestamps.count >= 2 {
+            miFitnessBackgroundWarning = true
+        }
+
+        sessionKeys = nil
+        bandAppReady = false
+        rpkUploadTask?.cancel()
+        writeSlices.removeAll()
+        recentOutboundDataFrames.removeAll()
+        appendDiag("! \(reason) — Tự động khôi phục phiên mã hóa BLE sau 1.6s...")
+        statusMessage = miFitnessBackgroundWarning
+            ? "⚠️ App Mi Fitness đang mở ngầm giành Bluetooth — Hãy vuốt đóng hẳn Mi Fitness để ổn định!"
+            : "Đang tự động đồng bộ lại khóa phiên BLE V2 với Band 9 Pro..."
+
+        autoReauthTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            guard let self else { return }
+            self.autoReauthTask = nil
+            guard self.peripheral?.state == .connected, self.txWriteChar != nil else { return }
+            self.txSeq = 0
+            self.corruptedDecryptStreak = 0
+            self.phase = .handshaking
+            self.enqueueFrame(.sessionConfigStart())
         }
     }
 
@@ -743,10 +842,13 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         rpkUploadTask?.cancel()
         rpkHandshakeWatchdogTask?.cancel()
         hybridFallbackTask?.cancel()
+        autoReauthTask?.cancel()
+        autoReauthTask = nil
         phase = .disconnected
         statusMessage = message
         sessionKeys = nil
         bandAppReady = false
+        corruptedDecryptStreak = 0
         writeSlices.removeAll()
         recentOutboundDataFrames.removeAll()
         pendingSceneEnvelopes.removeAll()
@@ -761,7 +863,6 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             }
         }
         let encoded = frame.encode()
-        // Cap BLE GATT write slices to 244 bytes (matching Xiaomi Band 9 Pro 247B ATT MTU buffer ceiling)
         let mtu = min(244, max(20, p.maximumWriteValueLength(for: .withoutResponse)))
         var offset = 0
         while offset < encoded.count {
@@ -828,6 +929,11 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
     private func handleIncomingFrame(_ frame: XiaomiWireProtocol.V2Frame) {
         switch frame.type {
         case .sessionConfig:
+            if sessionKeys != nil {
+                // Unsolicited SessionConfig means Mi Fitness just reset the shared 005E/005F session!
+                scheduleSelfHealingReauth(reason: "Phát hiện Mi Fitness làm mới SessionConfig")
+                return
+            }
             phase = .handshaking
             appendDiag("← SessionConfig OK • Bắt đầu miwear-auth 1/26")
             var rng = [UInt8](repeating: 0, count: 16)
@@ -839,7 +945,6 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             lastAckedSeq = frame.sequence
 
         case .nack:
-            appendDiag("! Nhận NACK seq=\(frame.sequence) — phát lại khung dữ liệu")
             if let idx = recentOutboundDataFrames.firstIndex(where: { $0.seq == frame.sequence }) {
                 let toReplay = recentOutboundDataFrames[idx...].map(\.frame)
                 for f in toReplay {
@@ -858,7 +963,6 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             }
 
         case .data:
-            // Always ACK every incoming DATA frame immediately
             enqueueFrame(.ack(sequence: frame.sequence))
             guard frame.payload.count >= 2 else { return }
             let channel = frame.payload[frame.payload.startIndex]
@@ -882,6 +986,11 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         let sub = fields.first(where: { $0.number == 2 })?.varint ?? 0
 
         if cType == 1 && sub == 26 {
+            guard phase == .handshaking, !phoneNonce.isEmpty else {
+                // Ignore foreign 1/26 DeviceVerify intended for Mi Fitness background sync
+                scheduleSelfHealingReauth(reason: "Mi Fitness vừa gửi 1/26 chạy ngầm")
+                return
+            }
             guard let dv = XiaomiWireProtocol.parseDeviceVerify(cmdBytes),
                   !candidateAuthKeys.isEmpty || authKeyData != nil else {
                 phase = .error
@@ -915,9 +1024,9 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             }
 
             guard let keys = matchedKeys else {
-                phase = .error
-                statusMessage = "AuthKey không khớp với vòng đeo đang đeo — hãy mở Mi Fitness đồng bộ 1 lần rồi lấy khóa lại"
-                appendDiag("✕ HMAC không khớp với khóa hiện tại")
+                // Might be a foreign nonce collision from Mi Fitness background task -> retry cleanly!
+                appendDiag("! HMAC không khớp (có thể va chạm phiên Mi Fitness ngầm) — thử kết nối lại")
+                scheduleSelfHealingReauth(reason: "Va chạm nonce xác thực ngầm")
                 return
             }
             self.sessionKeys = keys
@@ -934,14 +1043,31 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             let cdEnc = XiaomiCrypto.aes128CcmEncrypt(key: keys.encKey, nonce12: nonce12, plaintext: cdPlain)
             appendDiag("← 1/26 Khớp khóa HMAC • Gửi xác nhận 1/27 (iOS)")
             sendPlaintextAuthCommand(XiaomiWireProtocol.buildAppConfirm(appHmac: appHmac, encryptedCompanionDevice: cdEnc))
+
         } else if cType == 1 && sub == 27 {
-            phase = .ready
+            if let errStatus = XiaomiWireProtocol.parseAuthConfirmStatus(cmdBytes), errStatus != 0 {
+                appendDiag("✕ 1/27 bị từ chối (status=\(errStatus))")
+                scheduleSelfHealingReauth(reason: "1/27 trả về status \(errStatus)")
+                return
+            }
+            guard sessionKeys != nil else { return }
+
+            corruptedDecryptStreak = 0
+            phase = isActivelyNavigating ? .streamingMap : .ready
             updateActiveEngineBadge()
-            statusMessage = "Đã kết nối mã hóa với \(connectedBandName) — Bấm 'Rung & Hiện Thử' để kiểm tra ngay!"
-            appendDiag("✓ 1/27 Xác thực BLE V2 hoàn tất! Truy vấn 2/2, 2/1, 20/0")
+            statusMessage = isActivelyNavigating
+                ? "Đã khôi phục kênh mã hóa & tiếp tục dẫn đường trên \(connectedBandName)!"
+                : "Đã kết nối mã hóa với \(connectedBandName) — Bấm 'Rung & Hiện Thử' để kiểm tra ngay!"
+            appendDiag("✓ 1/27 Xác thực BLE V2 hoàn tất! Bật tự sáng màn hình 7/7 & truy vấn 2/2, 2/1, 20/0")
+
+            sendEncryptedCommand(XiaomiWireProtocol.buildSetNotificationWakeScreen(enabled: true))
             sendEncryptedCommand(XiaomiWireProtocol.buildSimpleCommand(type: 2, subtype: 2))
             sendEncryptedCommand(XiaomiWireProtocol.buildSimpleCommand(type: 2, subtype: 1))
             sendEncryptedCommand(XiaomiWireProtocol.buildSimpleCommand(type: 20, subtype: 0))
+
+            if isActivelyNavigating, let hud = cachedHudForReplay, shouldUseNativeHud {
+                pushNativeHudCard(title: hud.title, subTitle: hud.subTitle, body: hud.body, urgentSound: false)
+            }
         }
     }
 
@@ -949,6 +1075,18 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         let fields = XiaomiWireProtocol.ProtoReader.parse(cmdBytes)
         let cType = fields.first(where: { $0.number == 1 })?.varint ?? 0
         let sub = fields.first(where: { $0.number == 2 })?.varint ?? 0
+
+        // Detect session key desynchronization (e.g. Mi Fitness hijacked 005E/005F in background -> cType == 0)
+        guard cType >= 1 && cType <= 30 && sub <= 160 else {
+            corruptedDecryptStreak += 1
+            if corruptedDecryptStreak >= 2 {
+                corruptedDecryptStreak = 0
+                scheduleSelfHealingReauth(reason: "Khóa giải mã bị Mi Fitness chạy ngầm ghi đè")
+            }
+            return
+        }
+        corruptedDecryptStreak = 0
+        miFitnessBackgroundWarning = false
 
         switch (cType, sub) {
         case (2, 1):
@@ -969,6 +1107,9 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
                 }
                 appendDiag("← 2/2 Model: \(meta.model) • FW: \(meta.firmware)")
             }
+
+        case (7, 7):
+            appendDiag("← 7/7 Đã bật tự sáng màn hình Band khi có thẻ dẫn đường")
 
         case (20, 0):
             let apps = XiaomiWireProtocol.parseRpkList(cmdBytes)
@@ -994,9 +1135,9 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
                     rpkHandshakeWatchdogTask?.cancel()
                     self.rpkInstallProgress = 1.0
                     self.phase = isActivelyNavigating ? .streamingMap : .ready
-                    self.statusMessage = "Đã cài ProBand Map v2.4 thành công! Đang mở trên cổ tay (nếu màn hình khoá, hãy mở 'ProBand Map' trong danh sách app của Band)."
+                    self.statusMessage = "✅ Đã cài ProBand Map v2.5 vào đồng hồ! Hãy vuốt menu ứng dụng trên Band 9 Pro mở 'ProBand Map' để xem Bản đồ 60Hz."
                     launchMapAppOnWrist()
-                } else if isActivelyNavigating && currentSettings.bandDisplayMode != .nativeGlobalHudOnly {
+                } else if isActivelyNavigating && currentSettings.bandDisplayMode != .nativeGlobalHudOnly && currentSettings.bandDisplayMode != .iosAncsUniversal {
                     launchMapAppOnWrist()
                 }
             } else {
@@ -1008,7 +1149,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             rpkHandshakeWatchdogTask?.cancel()
             if let reply = XiaomiWireProtocol.parseRpkInstallPrepareReply(cmdBytes) {
                 if let sl = reply.expectedSliceLength, sl >= 256 {
-                    self.negotiatedSliceLength = sl
+                    self.negotiatedSliceLength = min(sl, 2048)
                 }
                 appendDiag("← 20/1 Chuẩn bị RPK status=\(reply.status), slice=\(negotiatedSliceLength)")
                 if reply.status == 0, let rpkData = pendingRpkData, let md5 = pendingRpkMd5 {
@@ -1019,14 +1160,14 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
                     phase = .ready
                     rpkInstallProgress = 0
                     updateActiveEngineBadge()
-                    statusMessage = "Firmware Quốc tế trên vòng từ chối cài RPK (mã \(reply.status)) — Đã tự động kích hoạt chế độ HUD Dẫn Đường Gốc Quốc Tế (dẫn đường 100% không cần RPK)!"
+                    statusMessage = "Band từ chối chuẩn bị RPK (mã \(reply.status)) — Đã tự bật HUD Tiếng Việt trực tiếp!"
                 }
             }
 
         case (22, 0):
             rpkHandshakeWatchdogTask?.cancel()
             guard let rpkData = pendingRpkData, let md5 = pendingRpkMd5 else { return }
-            var chunkSize = negotiatedSliceLength
+            var chunkSize = min(negotiatedSliceLength, 2048)
             if let upBytes = fields.first(where: { $0.number == 24 })?.bytes,
                let ackBytes = XiaomiWireProtocol.ProtoReader.parse(upBytes).first(where: { $0.number == 2 })?.bytes {
                 let ackFields = XiaomiWireProtocol.ProtoReader.parse(ackBytes)
@@ -1035,8 +1176,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
                 appendDiag("← 22/0 MassUpload errno=\(errno), sliceLen=\(bandChunk ?? UInt64(chunkSize))")
 
                 if errno == 2 {
-                    // Already uploaded with identical MD5! Refresh 20/0 list and launch right away
-                    statusMessage = "Gói ProBand Map 2.4 đã có sẵn trên Band — đang xác nhận & mở ứng dụng..."
+                    statusMessage = "Gói ProBand Map 2.5 đã có sẵn trên Band — đang xác nhận..."
                     sendEncryptedCommand(XiaomiWireProtocol.buildSimpleCommand(type: 20, subtype: 0))
                     return
                 } else if errno != 0 {
@@ -1050,7 +1190,8 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
                     return
                 }
                 if let bc = bandChunk, bc >= 256 {
-                    chunkSize = Int(bc)
+                    // Cap at 2048B so BLE RX buffer on Band 9 Pro never resets mid-stream
+                    chunkSize = min(Int(bc), 2048)
                 }
             }
             self.uploadParts = XiaomiWireProtocol.buildChannel2UploadParts(
@@ -1058,7 +1199,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
                 md5: md5,
                 chunkSize: chunkSize
             )
-            appendDiag("→ Bắt đầu truyền \(uploadParts.count) mảnh Channel-2 (slice <= \(chunkSize - 6)B)")
+            appendDiag("→ Truyền ổn định \(uploadParts.count) mảnh Channel-2 (slice <= \(chunkSize - 6)B)")
             startPacedChannel2UploadTask()
 
         case (20, 2):
@@ -1067,7 +1208,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             appendDiag("← 20/2 Kết quả cài RPK từ Band: code=\(resultCode)")
             if resultCode == 0 {
                 rpkInstallProgress = 0.98
-                statusMessage = "Band 9 Pro báo cài RPK thành công — đang lấy chữ ký & mở ứng dụng..."
+                statusMessage = "Band 9 Pro báo cài RPK v2.5 thành công — đang mở kết nối..."
                 sendEncryptedCommand(XiaomiWireProtocol.buildSimpleCommand(type: 20, subtype: 0))
             } else {
                 awaitingPostInstallLaunch = false
@@ -1075,7 +1216,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
                 phase = .ready
                 rpkInstallProgress = 0
                 updateActiveEngineBadge()
-                statusMessage = "Firmware Quốc tế của Band 9 Pro chặn RPK tự ký (mã 20/2=\(resultCode)) — Đã tự bật HUD Dẫn Đường Gốc Quốc Tế (sang tab Dẫn đường dùng ngay 100%)!"
+                statusMessage = "Band trả về mã 20/2=\(resultCode) — Đã tự bật HUD Dẫn Đường Tiếng Việt trực tiếp!"
             }
 
         case (20, 6), (20, 9):
@@ -1085,7 +1226,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
                 self.rpkFingerprint = evt.fingerprint
             }
             if evt.subtype == 6 {
-                appendDiag("← 20/6 ProBand Map trên cổ tay vừa mở kết nối Interconnect!")
+                appendDiag("← 20/6 ProBand Map trên đồng hồ vừa gọi getReadyState()!")
                 let reply = XiaomiWireProtocol.buildPhoneAppStatus(
                     packageName: evt.packageName,
                     fingerprint: self.rpkFingerprint,
@@ -1101,7 +1242,7 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
             }
 
         case (7, 16):
-            appendDiag("← 7/16 Band hỏi icon thông báo (dùng icon mặc định HyperOS)")
+            appendDiag("← 7/16 Band nhận thông báo HUD 7/0 thành công (hỏi icon ứng dụng)")
 
         default:
             appendDiag("← Lệnh \(cType)/\(sub) (\(cmdBytes.count)B)")
@@ -1111,11 +1252,10 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
     private func describeMassUploadError(_ errno: Int) -> String {
         switch errno {
         case 1: return "Vòng đeo đang bận xử lý tác vụ khác (errno 1) — vui lòng thử lại sau vài giây."
-        case 3: return "Bộ nhớ ứng dụng trên Band đã đầy (errno 3) — hãy xoá bớt mặt đồng hồ cũ hoặc dùng ngay chế độ HUD Gốc Quốc Tế."
+        case 3: return "Bộ nhớ ứng dụng trên Band đã đầy (errno 3)."
         case 4: return "Pin Band đang quá yếu để cài ứng dụng (errno 4)."
-        case 5: return "Phiên bản RPK trên Band mới hơn hoặc trùng (errno 5) — đang dùng chế độ dẫn đường trực tiếp."
-        case 6: return "Firmware Quốc tế hiện tại tắt cổng cài RPK ngoài (errno 6) — Đã tự bật HUD Dẫn Đường Gốc Quốc Tế (hoạt động 100%)!"
-        default: return "Không thể truyền RPK (errno \(errno)) — Đã tự bật HUD Dẫn Đường Gốc Quốc Tế để dẫn đường ngay!"
+        case 5: return "Phiên bản RPK trên Band đã mới nhất (errno 5)."
+        default: return "Không thể truyền RPK (errno \(errno)) — Đã tự bật HUD Dẫn Đường Tiếng Việt trực tiếp!"
         }
     }
 
@@ -1127,12 +1267,11 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         rpkUploadTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var index = 0
-            let batchSize = 4
+            let batchSize = 2
 
             while index < parts.count && !Task.isCancelled && self.phase == .installingRpk {
-                // Respect BLE write queue backpressure before pushing next 4-part window
                 var waitGuard = 0
-                while self.writeSlices.count > 44 && waitGuard < 20 && !Task.isCancelled {
+                while self.writeSlices.count > 28 && waitGuard < 25 && !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 20_000_000)
                     waitGuard += 1
                 }
@@ -1145,33 +1284,21 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
                 }
 
                 self.rpkInstallProgress = min(0.95, max(0.05, Double(index) / Double(parts.count) * 0.95))
-                self.statusMessage = "Đang đẩy ProBand Map 2.4 lên Band 9 Pro (\(Int(self.rpkInstallProgress * 100))%)..."
-                try? await Task.sleep(nanoseconds: 32_000_000) // 32ms smooth BLE V2 window pacing
+                self.statusMessage = "Đang đẩy ProBand Map 2.5 lên Band 9 Pro (\(Int(self.rpkInstallProgress * 100))%)..."
+                try? await Task.sleep(nanoseconds: 38_000_000)
             }
 
             guard !Task.isCancelled, self.phase == .installingRpk else { return }
             self.appendDiag("✓ Đã gửi đủ \(parts.count)/\(parts.count) mảnh Channel-2 • Chờ kết quả 20/2...")
-            self.statusMessage = "Đã truyền 100% gói RPK — đang chờ Band 9 Pro xác nhận cài đặt..."
+            self.statusMessage = "Đã truyền 100% gói RPK 2.5 — đang chờ Band 9 Pro xác nhận..."
 
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled, self.phase == .installingRpk else { return }
             self.sendEncryptedCommand(XiaomiWireProtocol.buildSimpleCommand(type: 20, subtype: 0))
 
-            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled, self.phase == .installingRpk else { return }
             self.sendEncryptedCommand(XiaomiWireProtocol.buildSimpleCommand(type: 20, subtype: 0))
-
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard !Task.isCancelled, self.phase == .installingRpk else { return }
-            if !self.isRpkInstalled {
-                self.awaitingPostInstallLaunch = false
-                self.rpkGlobalFallbackActive = true
-                self.phase = .ready
-                self.rpkInstallProgress = 0
-                self.updateActiveEngineBadge()
-                self.appendDiag("! Sau truyền 100%, danh sách 20/0 vẫn trống — Firmware Quốc tế ẩn RPK tự ký, chuyển sang HUD Gốc Quốc Tế")
-                self.statusMessage = "Đã truyền 100% nhưng Firmware Quốc tế trên Band 9 Pro khoá RPK tự ký — Đã tự động kích hoạt HUD Dẫn Đường Gốc Quốc Tế (dẫn đường & báo Phạt nguội hoạt động 100%)!"
-            }
         }
     }
 
@@ -1181,14 +1308,15 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         self.rpkGlobalFallbackActive = false
         hybridFallbackTask?.cancel()
         updateActiveEngineBadge()
+        statusMessage = "🟢 Đã thông kênh Bản đồ 60Hz với ProBand Map trên màn hình Band 9 Pro!"
 
-        if currentSettings.bandDisplayMode != .nativeGlobalHudOnly {
-            // Clear any fallback system notification card so the 60Hz dark mini-map canvas stays unobstructed
+        if currentSettings.bandDisplayMode != .nativeGlobalHudOnly && currentSettings.bandDisplayMode != .iosAncsUniversal {
+            onDismissIosAncsHudCard?()
             sendEncryptedCommand(XiaomiWireProtocol.buildDismissNavigationNotification())
 
             if !wasReady || isActivelyNavigating {
                 if let cachedScene = cachedSceneForReplay {
-                    appendDiag("→ Phát lại ngay Bản đồ True-Black \(cachedScene.scene.sceneId) sang RPK vừa mở")
+                    appendDiag("→ Truyền ngay Bản đồ True-Black \(cachedScene.scene.sceneId) sang màn hình Band 9 Pro")
                     enqueueSceneChunksForRpk(
                         cachedScene.scene,
                         initialDx: cachedScene.dx,
@@ -1207,21 +1335,31 @@ public final class CoreBluetoothBandSession: NSObject, ObservableObject {
         switch topic {
         case "hello":
             let model = (json["model"] as? String) ?? ""
-            appendDiag("← 20/9 RPK hello từ cổ tay (\(model))")
+            appendDiag("← 20/9 RPK hello từ cổ tay (\(model)) — Kênh Bản đồ 60Hz SẴN SÀNG!")
+            // Confirm 20/7 connected again + send welcome
+            if !rpkFingerprint.isEmpty {
+                sendEncryptedCommand(
+                    XiaomiWireProtocol.buildPhoneAppStatus(
+                        packageName: XiaomiWireProtocol.targetRpkPackage,
+                        fingerprint: rpkFingerprint,
+                        connected: true
+                    )
+                )
+            }
             sendInterconnectJSON([
                 "t": "welcome",
-                "v": 4,
+                "v": 5,
                 "cfg": currentSettings.toWireDict()
             ])
             handleRpkBecameReadyOnWrist()
 
         case "pong":
-            appendDiag("← 20/9 RPK pong — kênh 2 chiều hoạt động hoàn hảo!")
-            statusMessage = "Kênh Bản đồ 60Hz hai chiều với ProBand Map trên cổ tay đã thông suốt!"
+            appendDiag("← 20/9 RPK pong — Bản đồ 2 chiều trên cổ tay phản hồi hoàn hảo!")
+            statusMessage = "🟢 Kênh Bản đồ 60Hz hai chiều trên cổ tay đã thông suốt!"
 
         case "scene.ok":
             if let sid = json["sid"] as? String {
-                appendDiag("← 20/9 Band đã vẽ xong khung bản đồ \(sid)")
+                appendDiag("← 20/9 Band 9 Pro đã hiển thị khung bản đồ \(sid)")
                 onSceneConfirmed?(sid)
             }
 

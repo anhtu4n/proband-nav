@@ -3,13 +3,13 @@ import Foundation
 import CoreLocation
 import MapKit
 import UIKit
+import UserNotifications
 import ProBandNavCore
 
-/// ProBandNav v2.0 iOS Navigation Orchestrator:
+/// ProBandNav v2.5 iOS Navigation Orchestrator:
 /// - $0 Free Motorbike-First Routing (`FreeOSRMRoutingService` avoiding car-only expressways + Apple `MKDirections` fallback)
 /// - 100% Real OpenStreetMap road/waterway vector geometry + speed limits (`maxspeed`) + traffic lights + Phạt Nguội cameras
-/// - Smart Intersection Auto-Zoom & Off-Route Automatic Rerouting
-/// - Thermal-aware scene throttling (prevents Band 9 Pro flash/CPU wear while locked in pocket)
+/// - Triple-Engine Band 9 Pro Global Delivery: 60Hz `.rpk` Dark Mini-Map + Vela `proto2` BLE V2 HUD + Apple Bluetooth ANCS Bridge
 @MainActor
 public final class NavigationViewModel: NSObject, ObservableObject {
 
@@ -23,6 +23,7 @@ public final class NavigationViewModel: NSObject, ObservableObject {
     @Published public var isImportingKeys: Bool = false
     @Published public private(set) var provisioningHealth: MiFitnessKeyExtractor.ProvisioningHealth
     @Published public private(set) var dropFolderItemCount: Int = 0
+    @Published public private(set) var ancsNotificationsAuthorized: Bool = false
     @Published public var vehicleProfile: FreeOSRMRoutingService.VehicleProfile = .motorbike
     @Published public var riderSettings = RiderSmartSettings() {
         didSet {
@@ -53,6 +54,7 @@ public final class NavigationViewModel: NSObject, ObservableObject {
     public let bandSession = CoreBluetoothBandSession()
     public let safetyEngine = OSMCorridorSafetyEngine()
 
+    private static let liveAncsNotificationId = "com.probandnav.live.hud"
     private let locationManager = CLLocationManager()
     private var osrmSteps: [FreeOSRMRoutingService.RouteStep] = []
     private var fallbackMkRoute: MKRoute?
@@ -70,6 +72,7 @@ public final class NavigationViewModel: NSObject, ObservableObject {
     public override init() {
         self.provisioningHealth = MiFitnessKeyExtractor.inspectSideloadProvisioning()
         super.init()
+        UNUserNotificationCenter.current().delegate = self
         _ = MiFitnessKeyExtractor.ensureDropFolderVisibleInFilesApp()
         self.dropFolderItemCount = MiFitnessKeyExtractor.countUserItemsInDropFolder()
 
@@ -122,7 +125,19 @@ public final class NavigationViewModel: NSObject, ObservableObject {
             self.riderSettings = updated
         }
 
+        bandSession.onDeliverIosAncsHudCard = { [weak self] title, subtitle, body, playSound in
+            guard let self else { return }
+            Task { await self.postIosAncsNavigationBanner(title: title, subTitle: subtitle, body: body, playSound: playSound) }
+        }
+
+        bandSession.onDismissIosAncsHudCard = {
+            let center = UNUserNotificationCenter.current()
+            center.removeDeliveredNotifications(withIdentifiers: [Self.liveAncsNotificationId])
+            center.removePendingNotificationRequests(withIdentifiers: [Self.liveAncsNotificationId])
+        }
+
         Task {
+            await self.refreshAncsAuthorizationStatus()
             self.corridorHazards = await safetyEngine.allUserAndSeededCameras()
         }
     }
@@ -319,13 +334,89 @@ public final class NavigationViewModel: NSObject, ObservableObject {
               let rpkData = try? Data(contentsOf: rpkURL) else {
             return
         }
-        bandSession.installBundledRpk(rpkData, versionCode: 4)
+        bandSession.installBundledRpk(rpkData, versionCode: 5)
     }
 
     public func testBandVibrationAndHud() {
         UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
         bandSession.currentSettings = riderSettings
-        bandSession.sendHardwareTestPulse()
+        if riderSettings.mirrorToIosAncsWhenRpkClosed || riderSettings.bandDisplayMode == .iosAncsUniversal {
+            Task {
+                _ = await requestAncsAuthorizationIfNeeded()
+                bandSession.sendHardwareTestPulse()
+            }
+        } else {
+            bandSession.sendHardwareTestPulse()
+        }
+    }
+
+    public func testIosAncsHudDirectly() {
+        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+        Task {
+            let granted = await requestAncsAuthorizationIfNeeded()
+            guard granted else {
+                bannerNotice = "Vui lòng bật quyền Thông báo cho ProBandNav trong Cài đặt iPhone để phát qua ANCS."
+                return
+            }
+            await postIosAncsNavigationBanner(
+                title: "↱ 120m • Rẽ phải",
+                subTitle: "44/50 km/h • Phạt nguội 300m",
+                body: "Đ. Nguyễn Huệ (Test ANCS iOS → Band 9 Pro)",
+                playSound: riderSettings.masterVibrate
+            )
+        }
+    }
+
+    public func refreshAncsAuthorizationStatus() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        self.ancsNotificationsAuthorized =
+            settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+    }
+
+    @discardableResult
+    public func requestAncsAuthorizationIfNeeded() async -> Bool {
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
+            self.ancsNotificationsAuthorized = true
+            return true
+        }
+        if settings.authorizationStatus == .notDetermined {
+            let ok = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+            self.ancsNotificationsAuthorized = ok
+            return ok
+        }
+        self.ancsNotificationsAuthorized = false
+        return false
+    }
+
+    private func postIosAncsNavigationBanner(
+        title: String,
+        subTitle: String,
+        body: String,
+        playSound: Bool
+    ) async {
+        let ok = await requestAncsAuthorizationIfNeeded()
+        guard ok else { return }
+
+        let content = UNMutableNotificationContent()
+        content.title = title
+        if !subTitle.isEmpty {
+            content.subtitle = subTitle
+        }
+        content.body = body
+        content.threadIdentifier = "com.probandnav.navigation"
+        if playSound {
+            content.sound = .default
+        }
+        content.interruptionLevel = .timeSensitive
+
+        let req = UNNotificationRequest(
+            identifier: Self.liveAncsNotificationId,
+            content: content,
+            trigger: nil
+        )
+        try? await UNUserNotificationCenter.current().add(req)
     }
 
     // MARK: - One-Tap Pin Phạt Nguội Camera
@@ -366,6 +457,10 @@ public final class NavigationViewModel: NSObject, ObservableObject {
         locationManager.requestAlwaysAuthorization()
         locationManager.startUpdatingLocation()
         locationManager.startUpdatingHeading()
+
+        if riderSettings.mirrorToIosAncsWhenRpkClosed || riderSettings.bandDisplayMode == .iosAncsUniversal {
+            _ = await requestAncsAuthorizationIfNeeded()
+        }
 
         // Auto-connect BLE V2 in the background if user already extracted AuthKey but hasn't tapped Connect yet
         if !bandSession.isEncryptedSessionReady,
@@ -838,6 +933,18 @@ extension NavigationViewModel: CLLocationManagerDelegate {
                 await self.pushLivePose(for: latest)
             }
         }
+    }
+}
+
+extension NavigationViewModel: UNUserNotificationCenterDelegate {
+    nonisolated public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        if notification.request.content.sound != nil {
+            return [.banner, .list, .sound]
+        }
+        return [.banner, .list]
     }
 }
 #endif

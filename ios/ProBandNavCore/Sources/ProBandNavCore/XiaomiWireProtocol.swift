@@ -293,6 +293,21 @@ public enum XiaomiWireProtocol {
         return cd.data
     }
 
+    /// Parses Command 1/27 status (`0` or `nil` = authenticated OK; non-zero = rejected).
+    public static func parseAuthConfirmStatus(_ commandBytes: Data) -> UInt32? {
+        let top = ProtoReader.parse(commandBytes)
+        if let topStatus = top.first(where: { $0.number == 100 })?.varint {
+            return UInt32(clamping: topStatus)
+        }
+        if let accountBytes = top.first(where: { $0.number == 3 })?.bytes {
+            let acc = ProtoReader.parse(accountBytes)
+            if let accStatus = acc.first(where: { $0.number == 8 })?.varint {
+                return UInt32(clamping: accStatus)
+            }
+        }
+        return nil
+    }
+
     /// Command 2/1 Battery & Command 2/2 DeviceInfo
     public static func buildSimpleCommand(type: UInt32, subtype: UInt32) -> Data {
         var cmd = ProtoWriter()
@@ -484,8 +499,10 @@ public enum XiaomiWireProtocol {
     // MARK: - Universal Native Global Band 9 Pro HUD & Haptic Commands (Type 7 & Type 2)
 
     public static let liveNavigationNotificationId: UInt32 = 7701
+    public static let defaultNotificationAppGroup = "probandnav"
 
     /// Formats a POSIX-safe 24-hour local timestamp `"yyyyMMdd'T'HHmmss"` required by Xiaomi `wear_notification.proto`.
+    /// Note: Vela firmware parses `strchr(date, 'T') + 1` directly, so the `'T'` separator and 15-char length are mandatory.
     public static func formatNotificationTimestamp(_ date: Date = Date(), timeZone: TimeZone = .current) -> String {
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
@@ -495,61 +512,75 @@ public enum XiaomiWireProtocol {
         return fmt.string(from: date)
     }
 
-    /// Command 7/0: Native HyperOS / Vela Notification HUD Card (`notification(9).notification2(3).notification3(1)`).
-    /// Works 100% natively on ALL Xiaomi Smart Band 9 Pro / 10 Pro / 11 Pro Global & CN firmwares without requiring any `.rpk`,
-    /// automatically waking the 1.74" AMOLED screen and updating `notificationId` in-place with full Vietnamese typography.
+    /// Command 7/7 (`SET_AUTO_SCREEN`): Ensures the Band 9 Pro wakes its AMOLED screen automatically when a `7/0` HUD card arrives.
+    public static func buildSetNotificationWakeScreen(enabled: Bool = true) -> Data {
+        var cmd = ProtoWriter()
+        cmd.writeUInt32(1, 7)
+        cmd.writeUInt32(2, 7)
+        cmd.writeMessage(9) { notif in
+            notif.writeBool(7, enabled)
+        }
+        return cmd.data
+    }
+
+    /// Command 7/0 (`ADD_NOTIFY`): Native Vela / HyperOS `notification(9).data(1)` (`NotifyData`).
+    /// Encodes all 10 `proto2 required` fields (`app_id=1`, `app_name=2`, `title=3`, `sub_title=4`, `text=5`,
+    /// `date=6`, `uid=7`, `app_group=9`, `call_number=10`, `key=12`) required by Vela's `nanopb` decoder.
     public static func buildLiveNavigationNotification(
         title: String,
         body: String,
         subTitle: String = "",
         appName: String = "ProBandNav",
-        packageName: String = targetRpkPackage,
+        packageName: String = "moe.astralsight.astrobox.plugin.probandnav",
+        appGroup: String = defaultNotificationAppGroup,
         notificationId: UInt32 = liveNavigationNotificationId,
         date: Date = Date()
     ) -> Data {
         let safeAppName = appName.isEmpty ? "ProBandNav" : appName
-        let key = "0|\(packageName)|\(notificationId)|null|12345"
+        let safeGroup = appGroup.isEmpty ? defaultNotificationAppGroup : appGroup
+        let key = "\(safeGroup):\(notificationId)"
         let timestamp = formatNotificationTimestamp(date)
 
         var cmd = ProtoWriter()
         cmd.writeUInt32(1, 7)
         cmd.writeUInt32(2, 0)
         cmd.writeMessage(9) { notif in
-            notif.writeMessage(3) { notif2 in
-                notif2.writeMessage(1) { data in
-                    data.writeString(1, packageName)
-                    data.writeString(2, safeAppName)
-                    data.writeString(3, title)
-                    data.writeString(4, subTitle)
-                    data.writeString(5, body)
-                    data.writeString(6, timestamp)
-                    data.writeUInt32(7, notificationId)
-                    data.writeBool(8, false)  // isCall = false
-                    data.writeBool(11, false) // repliesAllowed = false
-                    data.writeString(12, key)
-                    data.writeBool(13, false) // openOnPhone = false
-                }
+            notif.writeMessage(1) { data in
+                data.writeString(1, packageName)
+                data.writeString(2, safeAppName)
+                data.writeString(3, title)
+                data.writeString(4, subTitle)
+                data.writeString(5, body)
+                data.writeString(6, timestamp)
+                data.writeUInt32(7, notificationId)
+                data.writeString(9, safeGroup) // proto2 required app_group
+                data.writeString(10, "")       // proto2 required call_number (must serialize empty string)
+                data.writeBool(11, false)      // support_reply = false
+                data.writeString(12, key)      // proto2 required key
+                data.writeBool(13, false)      // support_open = false
             }
         }
         return cmd.data
     }
 
-    /// Command 7/1: Dismisses an active navigation HUD card (`notification(9).notificationDismiss(4).notificationId(1)`).
+    /// Command 7/1 (`REMOVE_NOTIFY`): Dismisses an active navigation HUD card (`notification(9).id(2)` `NotifyId`)
+    /// with all 4 `proto2 required` fields (`uid=1`, `app_id=2`, `app_group=3`, `key=4`).
     public static func buildDismissNavigationNotification(
         notificationId: UInt32 = liveNavigationNotificationId,
-        packageName: String = targetRpkPackage
+        packageName: String = "moe.astralsight.astrobox.plugin.probandnav",
+        appGroup: String = defaultNotificationAppGroup
     ) -> Data {
-        let key = "0|\(packageName)|\(notificationId)|null|12345"
+        let safeGroup = appGroup.isEmpty ? defaultNotificationAppGroup : appGroup
+        let key = "\(safeGroup):\(notificationId)"
         var cmd = ProtoWriter()
         cmd.writeUInt32(1, 7)
         cmd.writeUInt32(2, 1)
         cmd.writeMessage(9) { notif in
-            notif.writeMessage(4) { dismiss in
-                dismiss.writeMessage(1) { target in
-                    target.writeUInt32(1, notificationId)
-                    target.writeString(2, packageName)
-                    target.writeString(4, key)
-                }
+            notif.writeMessage(2) { target in
+                target.writeUInt32(1, notificationId)
+                target.writeString(2, packageName)
+                target.writeString(3, safeGroup)
+                target.writeString(4, key)
             }
         }
         return cmd.data

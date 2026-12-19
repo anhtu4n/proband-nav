@@ -308,7 +308,7 @@ struct BrandTopHeader: View {
                     Text("ProBandNav")
                         .font(.system(size: 22, weight: .bold, design: .rounded))
                         .foregroundColor(PBNTheme.textPrimary)
-                    Text("2.4")
+                    Text("2.5")
                         .font(.system(size: 11, weight: .bold, design: .rounded))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
@@ -1417,18 +1417,34 @@ struct BandDeviceSetupTab: View {
                     }
                 }
 
-                if isBleConnected {
+                if session.miFitnessBackgroundWarning {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(PBNTheme.coral)
+                            .padding(.top, 1)
+                        Text("Phát hiện app Mi Fitness vẫn đang chạy ngầm và vừa tranh kênh Bluetooth! Hãy vuốt đa nhiệm đóng hẳn Mi Fitness để kết nối ổn định 100%.")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(PBNTheme.coral)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(11)
+                    .background(PBNTheme.coral.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                }
+
+                HStack(spacing: 10) {
                     Button {
                         vm.testBandVibrationAndHud()
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             Image(systemName: "bell.and.waves.left.and.right.fill")
-                                .font(.system(size: 15, weight: .bold))
-                            Text("Rung & Hiện Thử Dẫn Đường Trên Band Ngay")
-                                .font(.system(size: 14, weight: .bold, design: .rounded))
+                                .font(.system(size: 13.5, weight: .bold))
+                            Text("Test HUD BLE V2")
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13.5)
+                        .padding(.vertical, 13)
                         .background(PBNTheme.amber.opacity(0.20))
                         .foregroundColor(PBNTheme.amber)
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1438,11 +1454,31 @@ struct BandDeviceSetupTab: View {
                         )
                     }
 
-                    Text("Bấm nút trên để kiểm tra tức thì: Band 9 Pro sẽ rung ngay (kể cả khi đặt trên bàn) và sáng màn hình hiển thị thẻ rẽ Tiếng Việt + Phạt nguội.")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(PBNTheme.textMuted)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        vm.testIosAncsHudDirectly()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "app.badge.fill")
+                                .font(.system(size: 13.5, weight: .bold))
+                            Text("Test ANCS iOS")
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(PBNTheme.emerald.opacity(0.20))
+                        .foregroundColor(PBNTheme.emerald)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(PBNTheme.emerald.opacity(0.45), lineWidth: 1)
+                        )
+                    }
                 }
+
+                Text("• 'Test HUD BLE V2': bắn thẻ dẫn đường chuẩn Vela proto2 (đã bỏ lệnh 2/18 chấm tròn).\n• 'Test ANCS iOS': bắn qua Thông báo Hệ thống Apple → luôn hiện chữ Tiếng Việt trên Band 9 Pro (nhớ cho phép Thông báo & bật 'Thông báo ứng dụng → Khác' trong Mi Fitness).")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(PBNTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -1471,6 +1507,9 @@ struct BandDeviceSetupTab: View {
                         UISelectionFeedbackGenerator().selectionChanged()
                         withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
                             vm.riderSettings.bandDisplayMode = mode
+                        }
+                        if mode == .iosAncsUniversal {
+                            Task { _ = await vm.requestAncsAuthorizationIfNeeded() }
                         }
                     } label: {
                         HStack(alignment: .top, spacing: 10) {
@@ -1502,6 +1541,19 @@ struct BandDeviceSetupTab: View {
                         )
                     }
                 }
+
+                Toggle(isOn: $vm.riderSettings.mirrorToIosAncsWhenRpkClosed) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Đồng bộ thêm qua Thông báo Gốc iOS (ANCS)")
+                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                            .foregroundColor(PBNTheme.textPrimary)
+                        Text("Đảm bảo thẻ chữ dẫn đường Tiếng Việt luôn hiện trên Band 9 Pro ngay cả khi chưa mở RPK")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(PBNTheme.textMuted)
+                    }
+                }
+                .tint(PBNTheme.emerald)
+                .padding(.top, 4)
             }
         }
     }
@@ -1509,41 +1561,57 @@ struct BandDeviceSetupTab: View {
     private func subtitleForDisplayMode(_ mode: BandDisplayMode) -> String {
         switch mode {
         case .hybridAuto:
-            return "Khuyên dùng: Mở bản đồ nền đen 60Hz nếu cài được RPK; tự động phát thẻ HUD Gốc Tiếng Việt sắc nét nếu chưa mở RPK hoặc Firmware Quốc tế khoá RPK."
+            return "Khuyên dùng: Truyền bản đồ nền đen 60Hz khi bạn mở 'ProBand Map' trên đồng hồ; tự động đẩy thẻ dẫn đường Tiếng Việt khi ở mặt đồng hồ thường."
         case .nativeGlobalHudOnly:
-            return "Hoạt động 100% ngay lập tức trên mọi máy Band 9 Pro Quốc tế mà không cần Bước 3 — tự bật sáng màn hình báo hướng rẽ, tốc độ, đèn giao thông & Phạt nguội 330m."
+            return "Truyền thẻ chữ Tiếng Việt trực tiếp qua BLE V2 (NotifyData proto2 chuẩn Vela), không cần mở RPK."
+        case .iosAncsUniversal:
+            return "Truyền qua kênh Thông báo Bluetooth chuẩn của iOS (ANCS) — hoạt động 100% kể cả khi bạn đang mở Mi Fitness chạy ngầm!"
         case .rpkMiniMapOnly:
-            return "Chỉ truyền ảnh bản đồ OSM nền đen 60Hz khi bạn đang mở ứng dụng 'ProBand Map' trên mặt đồng hồ."
+            return "Chỉ truyền bản đồ OSM nền đen 60Hz vào ứng dụng 'ProBand Map' trên đồng hồ."
         }
     }
 
     private var step3InstallRpkCard: some View {
-        PBNCard(padding: 18) {
+        PBNCard(padding: 18, accentBorder: session.bandAppReady ? PBNTheme.emerald : nil) {
             VStack(alignment: .leading, spacing: 14) {
                 stepHeader(
                     number: 3,
-                    done: session.installedRpkVersion >= 4 || session.rpkGlobalFallbackActive,
-                    title: "Cài Bản đồ Mini RPK 2.4 (Tuỳ chọn)",
-                    subtitle: "Bản v2.4 đã loại bỏ module gây văng trên bản Quốc tế & sửa chuẩn khung Channel-2. Nếu Firmware Quốc tế của vòng khoá RPK ngoài, app sẽ tự động dùng HUD Gốc Quốc Tế ở trên!"
+                    done: session.installedRpkVersion >= 5 || session.bandAppReady,
+                    title: "Cập nhật Bản đồ Mini RPK 2.5 (60Hz)",
+                    subtitle: "Bản RPK 2.5 bổ sung lệnh getReadyState() để mở khoá kênh bản đồ 2 chiều ngay khi bạn mở 'ProBand Map' trên đồng hồ."
                 )
 
-                if session.rpkGlobalFallbackActive {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "checkmark.shield.fill")
-                            .font(.system(size: 16, weight: .bold))
+                if session.bandAppReady {
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark.seal.fill")
                             .foregroundColor(PBNTheme.emerald)
+                        Text("🟢 Đã thông kênh Bản đồ 60Hz trực tiếp với ProBand Map trên màn hình Band 9 Pro!")
+                            .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                            .foregroundColor(PBNTheme.emerald)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PBNTheme.emerald.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                } else if session.isRpkInstalled {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "hand.tap.fill")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(PBNTheme.sky)
                             .padding(.top, 1)
-                        Text("Đã tự động kích hoạt HUD Dẫn Đường Gốc Quốc Tế cho Band 9 Pro của bạn! Bạn có thể chuyển sang tab 'Dẫn đường' ở góc trái dưới để tìm đường và sử dụng ngay 100%.")
-                            .font(.system(size: 12.5, weight: .medium))
+                        Text(session.installedRpkVersion >= 5
+                             ? "ProBand Map v2.5 đã cài vào đồng hồ! Hãy vuốt danh sách ứng dụng trên màn hình Band 9 Pro và chạm mở 'ProBand Map' để xem Bản đồ nền đen 60Hz."
+                             : "Đồng hồ đang có bản RPK cũ (v\(session.installedRpkVersion)) — Hãy bấm 'Nâng cấp ProBand Map 2.5' bên dưới rồi mở 'ProBand Map' trên đồng hồ!")
+                            .font(.system(size: 12.5, weight: .semibold))
                             .foregroundColor(PBNTheme.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(12)
-                    .background(PBNTheme.emerald.opacity(0.14))
+                    .background(PBNTheme.sapphire.opacity(0.16))
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(PBNTheme.emerald.opacity(0.38), lineWidth: 1)
+                            .stroke(PBNTheme.sky.opacity(0.38), lineWidth: 1)
                     )
                 }
 
@@ -1551,7 +1619,7 @@ struct BandDeviceSetupTab: View {
                     VStack(alignment: .leading, spacing: 6) {
                         ProgressView(value: session.rpkInstallProgress)
                             .tint(PBNTheme.emerald)
-                        Text("Đang truyền gói RPK chuẩn Quốc tế: \(Int(session.rpkInstallProgress * 100))%")
+                        Text("Đang truyền gói RPK 2.5 ổn định: \(Int(session.rpkInstallProgress * 100))%")
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             .foregroundColor(PBNTheme.emerald)
                     }
@@ -1563,17 +1631,17 @@ struct BandDeviceSetupTab: View {
                     } label: {
                         HStack(spacing: 7) {
                             Image(systemName: "arrow.down.app.fill")
-                            Text(session.installedRpkVersion >= 4 ? "Cài lại ProBand Map 2.4" : "Đẩy ProBand Map 2.4 lên Band")
+                            Text(session.installedRpkVersion >= 5 ? "Cài lại ProBand Map 2.5" : "Nâng cấp ProBand Map 2.5 lên Band")
                         }
                         .font(.system(size: 14, weight: .bold, design: .rounded))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 13)
-                        .background(PBNTheme.sapphire.opacity(0.20))
+                        .background(PBNTheme.sapphire.opacity(0.22))
                         .foregroundColor(PBNTheme.sky)
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(PBNTheme.sapphire.opacity(0.38), lineWidth: 1)
+                                .stroke(PBNTheme.sapphire.opacity(0.42), lineWidth: 1)
                         )
                     }
 
@@ -1582,7 +1650,7 @@ struct BandDeviceSetupTab: View {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             session.launchMapAppOnWrist()
                         } label: {
-                            Text("Mở trên tay")
+                            Text("Gọi mở")
                                 .font(.system(size: 13, weight: .bold, design: .rounded))
                                 .padding(.horizontal, 15)
                                 .padding(.vertical, 13)
@@ -1591,13 +1659,6 @@ struct BandDeviceSetupTab: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
                     }
-                }
-
-                if session.isRpkInstalled {
-                    Text("Mẹo: Sau khi cài xong, nếu màn hình vòng đeo đang tắt khiến lệnh tự mở chưa bật lên, hãy vuốt danh sách ứng dụng trên Band 9 Pro và chạm mở 'ProBand Map' 1 lần.")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(PBNTheme.sky)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }

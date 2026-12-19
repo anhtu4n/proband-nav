@@ -376,7 +376,46 @@ public enum XiaomiWireProtocol {
         return cmd.data
     }
 
+    /// Parses Command 20/1 (`install_response(3)`) -> `(prepareStatus, expectedSliceLength)`.
+    public static func parseRpkInstallPrepareReply(_ commandBytes: Data) -> (status: Int, expectedSliceLength: Int?)? {
+        let top = ProtoReader.parse(commandBytes)
+        guard let rpkBytes = top.first(where: { $0.number == 22 })?.bytes else { return nil }
+        let rpk = ProtoReader.parse(rpkBytes)
+        guard let replyBytes = rpk.first(where: { $0.number == 3 })?.bytes else { return nil }
+        let reply = ProtoReader.parse(replyBytes)
+        let status = Int(reply.first(where: { $0.number == 1 })?.varint ?? 99)
+        let sliceLen = reply.first(where: { $0.number == 2 })?.varint.map { Int($0) }
+        return (status, sliceLen)
+    }
+
+    /// Parses Command 20/2 (`install_result(4)`) -> result code (`0` = installed OK, non-zero = rejected/error).
+    public static func parseRpkInstallResult(_ commandBytes: Data) -> Int? {
+        let top = ProtoReader.parse(commandBytes)
+        guard let rpkBytes = top.first(where: { $0.number == 22 })?.bytes else { return nil }
+        let rpk = ProtoReader.parse(rpkBytes)
+        if let resField = rpk.first(where: { $0.number == 4 }) {
+            if let v = resField.varint {
+                return Int(v)
+            }
+            if let resBytes = resField.bytes {
+                let inner = ProtoReader.parse(resBytes)
+                if let code2 = inner.first(where: { $0.number == 2 })?.varint {
+                    return Int(code2)
+                }
+                if let code1 = inner.first(where: { $0.number == 1 })?.varint {
+                    return Int(code1)
+                }
+                // Empty message `{}` in Protobuf defaults uint32 code = 0 (success)
+                return 0
+            }
+        }
+        return nil
+    }
+
     /// Slices the RPK file into Channel-2 upload part payloads (`partCount u16 LE | partIndex u16 LE | slice`).
+    /// Per Xiaomi BLE V2 Mass Upload spec, `chunkSize` (`expected_slice_length`) includes the 2-byte V2 data
+    /// header (`channel=0x02, opcode=0x01`) + 4-byte part header (`total u16 | index u16`), so each data slice
+    /// MUST be at most `chunkSize - 6` bytes.
     public static func buildChannel2UploadParts(
         rpkData: Data,
         md5: Data,
@@ -395,7 +434,7 @@ public enum XiaomiWireProtocol {
         var crcLE = crc.littleEndian
         withUnsafeBytes(of: &crcLE) { blob.append(contentsOf: $0) }
 
-        let sliceCap = max(256, chunkSize - 4)
+        let sliceCap = max(128, chunkSize - 6)
         let totalParts = max(1, (blob.count + sliceCap - 1) / sliceCap)
         var parts: [Data] = []
         parts.reserveCapacity(totalParts)
@@ -418,8 +457,13 @@ public enum XiaomiWireProtocol {
         return parts
     }
 
-    /// Command 20/4: Launch Quick App directly on the user's wrist when navigation starts.
-    public static func buildRpkLaunch(packageName: String, fingerprint: Data) -> Data {
+    /// Command 20/4: Launch Quick App directly on the user's wrist using canonical Vela `hap://app/<pkg>/pages/index` URI.
+    public static func buildRpkLaunch(
+        packageName: String,
+        fingerprint: Data,
+        pagePath: String = "pages/index"
+    ) -> Data {
+        let hapUri = pagePath.isEmpty ? "" : "hap://app/\(packageName)/\(pagePath)"
         var cmd = ProtoWriter()
         cmd.writeUInt32(1, 20)
         cmd.writeUInt32(2, 4)
@@ -429,10 +473,118 @@ public enum XiaomiWireProtocol {
                     ref.writeString(1, packageName)
                     ref.writeBytes(2, fingerprint)
                 }
-                launch.writeString(2, packageName)
+                if !hapUri.isEmpty {
+                    launch.writeString(2, hapUri)
+                }
             }
         }
         return cmd.data
+    }
+
+    // MARK: - Universal Native Global Band 9 Pro HUD & Haptic Commands (Type 7 & Type 2)
+
+    public static let liveNavigationNotificationId: UInt32 = 7701
+
+    /// Formats a POSIX-safe 24-hour local timestamp `"yyyyMMdd'T'HHmmss"` required by Xiaomi `wear_notification.proto`.
+    public static func formatNotificationTimestamp(_ date: Date = Date(), timeZone: TimeZone = .current) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.timeZone = timeZone
+        fmt.dateFormat = "yyyyMMdd'T'HHmmss"
+        return fmt.string(from: date)
+    }
+
+    /// Command 7/0: Native HyperOS / Vela Notification HUD Card (`notification(9).notification2(3).notification3(1)`).
+    /// Works 100% natively on ALL Xiaomi Smart Band 9 Pro / 10 Pro / 11 Pro Global & CN firmwares without requiring any `.rpk`,
+    /// automatically waking the 1.74" AMOLED screen and updating `notificationId` in-place with full Vietnamese typography.
+    public static func buildLiveNavigationNotification(
+        title: String,
+        body: String,
+        subTitle: String = "",
+        appName: String = "ProBandNav",
+        packageName: String = targetRpkPackage,
+        notificationId: UInt32 = liveNavigationNotificationId,
+        date: Date = Date()
+    ) -> Data {
+        let safeAppName = appName.isEmpty ? "ProBandNav" : appName
+        let key = "0|\(packageName)|\(notificationId)|null|12345"
+        let timestamp = formatNotificationTimestamp(date)
+
+        var cmd = ProtoWriter()
+        cmd.writeUInt32(1, 7)
+        cmd.writeUInt32(2, 0)
+        cmd.writeMessage(9) { notif in
+            notif.writeMessage(3) { notif2 in
+                notif2.writeMessage(1) { data in
+                    data.writeString(1, packageName)
+                    data.writeString(2, safeAppName)
+                    data.writeString(3, title)
+                    data.writeString(4, subTitle)
+                    data.writeString(5, body)
+                    data.writeString(6, timestamp)
+                    data.writeUInt32(7, notificationId)
+                    data.writeBool(8, false)  // isCall = false
+                    data.writeBool(11, false) // repliesAllowed = false
+                    data.writeString(12, key)
+                    data.writeBool(13, false) // openOnPhone = false
+                }
+            }
+        }
+        return cmd.data
+    }
+
+    /// Command 7/1: Dismisses an active navigation HUD card (`notification(9).notificationDismiss(4).notificationId(1)`).
+    public static func buildDismissNavigationNotification(
+        notificationId: UInt32 = liveNavigationNotificationId,
+        packageName: String = targetRpkPackage
+    ) -> Data {
+        let key = "0|\(packageName)|\(notificationId)|null|12345"
+        var cmd = ProtoWriter()
+        cmd.writeUInt32(1, 7)
+        cmd.writeUInt32(2, 1)
+        cmd.writeMessage(9) { notif in
+            notif.writeMessage(4) { dismiss in
+                dismiss.writeMessage(1) { target in
+                    target.writeUInt32(1, notificationId)
+                    target.writeString(2, packageName)
+                    target.writeString(4, key)
+                }
+            }
+        }
+        return cmd.data
+    }
+
+    /// Command 2/18: Direct hardware wrist vibration & screen wake (`system(4).findDevice(5)`: `0` = start, `1` = stop).
+    /// Unlike notifications when "Only notify when worn" is enabled, Command 2/18 vibrates even when testing the band off-wrist on a desk.
+    public static func buildFindBandVibrate(start: Bool) -> Data {
+        var cmd = ProtoWriter()
+        cmd.writeUInt32(1, 2)
+        cmd.writeUInt32(2, 18)
+        cmd.writeMessage(4) { sys in
+            sys.writeUInt32(5, start ? 0 : 1)
+        }
+        return cmd.data
+    }
+
+    public static func maneuverArrowAndLabelVi(for maneuver: String) -> (arrow: String, label: String) {
+        switch maneuver {
+        case "left": return ("↰", "Rẽ trái")
+        case "right": return ("↱", "Rẽ phải")
+        case "slight_left": return ("↖", "Chếch trái")
+        case "slight_right": return ("↗", "Chếch phải")
+        case "uturn": return ("🔄", "Quay đầu")
+        case "roundabout": return ("⟳", "Vòng xuyến")
+        case "arrive": return ("🏁", "Tới đích")
+        default: return ("⬆️", "Đi thẳng")
+        }
+    }
+
+    public static func formatCompactDistanceVi(_ meters: Double) -> String {
+        if meters >= 1000 {
+            return String(format: "%.1fkm", meters / 1000.0)
+        }
+        return "\(max(0, Int(meters.rounded())))m"
     }
 
     /// Command 20/7: Phone status response (status = 1 activates `@system.interconnect` on the band).

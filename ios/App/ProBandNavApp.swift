@@ -308,7 +308,7 @@ struct BrandTopHeader: View {
                     Text("ProBandNav")
                         .font(.system(size: 22, weight: .bold, design: .rounded))
                         .foregroundColor(PBNTheme.textPrimary)
-                    Text("2.3")
+                    Text("2.4")
                         .font(.system(size: 11, weight: .bold, design: .rounded))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
@@ -316,7 +316,7 @@ struct BrandTopHeader: View {
                         .foregroundColor(PBNTheme.sky)
                         .clipShape(Capsule())
                 }
-                Text("XIAOMI BAND 9 PRO • REAL OSM")
+                Text("XIAOMI BAND 9 PRO GLOBAL • REAL OSM")
                     .font(.system(size: 10, weight: .semibold))
                     .tracking(0.8)
                     .foregroundColor(PBNTheme.textMuted)
@@ -590,23 +590,49 @@ struct RouteCockpitTab: View {
 
                     Spacer()
 
-                    if vm.lastSceneBytes > 0 {
-                        Text("True-Black \(String(format: "%.1f", Double(vm.lastSceneBytes) / 1024.0)) KB")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundColor(PBNTheme.textMuted)
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(session.isEncryptedSessionReady ? PBNTheme.emerald : PBNTheme.amber)
+                            .frame(width: 6, height: 6)
+                        Text(session.isEncryptedSessionReady ? session.activeEngineBadge : "Chưa nối Band")
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundColor(session.isEncryptedSessionReady ? PBNTheme.emerald : PBNTheme.amber)
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background((session.isEncryptedSessionReady ? PBNTheme.emerald : PBNTheme.amber).opacity(0.14))
+                    .clipShape(Capsule())
                 }
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await vm.resendCurrentNavToBand() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "applewatch.radiowaves.left.and.right")
+                            Text("Hiện lên Band")
+                        }
+                        .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(PBNTheme.emerald.opacity(0.18))
+                        .foregroundColor(PBNTheme.emerald)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(PBNTheme.emerald.opacity(0.36), lineWidth: 1)
+                        )
+                    }
+
                     Button {
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         Task { await vm.pinCurrentLocationAsSpeedCamera() }
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Image(systemName: "camera.fill")
-                            Text("Ghim Phạt Nguội")
+                            Text("+Phạt Nguội")
                         }
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .font(.system(size: 12.5, weight: .bold, design: .rounded))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(PBNTheme.amber.opacity(0.16))
@@ -622,9 +648,9 @@ struct RouteCockpitTab: View {
                         UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
                         vm.stopNavigation()
                     } label: {
-                        Text("Kết thúc")
-                            .font(.system(size: 13, weight: .bold, design: .rounded))
-                            .padding(.horizontal, 20)
+                        Text("Dừng")
+                            .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                            .padding(.horizontal, 16)
                             .padding(.vertical, 12)
                             .background(PBNTheme.coral.opacity(0.18))
                             .foregroundColor(PBNTheme.coral)
@@ -918,6 +944,7 @@ struct BandDeviceSetupTab: View {
     @ObservedObject private var session: CoreBluetoothBandSession
 
     @State private var showManualKeyEntry = false
+    @State private var showBleDiagnostics = false
 
     init(vm: NavigationViewModel) {
         self.vm = vm
@@ -941,7 +968,9 @@ struct BandDeviceSetupTab: View {
                     wearableHeroCard
                     step1ExtractKeyCard
                     step2BleConnectCard
+                    displayEngineModeCard
                     step3InstallRpkCard
+                    bleDiagnosticsCard
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
@@ -977,12 +1006,17 @@ struct BandDeviceSetupTab: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
-                        Text("BAND 9 PRO / 10 PRO")
+                        Text(session.deviceModelCode.isEmpty ? "BAND 9 PRO GLOBAL" : session.deviceModelCode.uppercased())
                             .font(.system(size: 10, weight: .bold))
                             .tracking(0.9)
                             .foregroundColor(PBNTheme.sky)
+                        if !session.firmwareVersion.isEmpty {
+                            Text("• FW \(session.firmwareVersion)")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundColor(PBNTheme.textMuted)
+                        }
                         if let bat = session.batteryPercent {
-                            Text("• PIN \(bat)%")
+                            Text("• \(bat)%")
                                 .font(.system(size: 10, weight: .bold, design: .rounded))
                                 .foregroundColor(PBNTheme.emerald)
                         }
@@ -1003,7 +1037,7 @@ struct BandDeviceSetupTab: View {
                             ok: hasValidKey
                         )
                         statusPill(
-                            title: isBleConnected ? "BLE V2 Sẵn sàng" : "Chưa kết nối",
+                            title: isBleConnected ? session.activeEngineBadge : "Chưa kết nối",
                             ok: isBleConnected
                         )
                     }
@@ -1334,7 +1368,7 @@ struct BandDeviceSetupTab: View {
     }
 
     private var step2BleConnectCard: some View {
-        PBNCard(padding: 18) {
+        PBNCard(padding: 18, accentBorder: isBleConnected ? PBNTheme.emerald.opacity(0.55) : nil) {
             VStack(alignment: .leading, spacing: 14) {
                 stepHeader(
                     number: 2,
@@ -1382,7 +1416,104 @@ struct BandDeviceSetupTab: View {
                         }
                     }
                 }
+
+                if isBleConnected {
+                    Button {
+                        vm.testBandVibrationAndHud()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "bell.and.waves.left.and.right.fill")
+                                .font(.system(size: 15, weight: .bold))
+                            Text("Rung & Hiện Thử Dẫn Đường Trên Band Ngay")
+                                .font(.system(size: 14, weight: .bold, design: .rounded))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13.5)
+                        .background(PBNTheme.amber.opacity(0.20))
+                        .foregroundColor(PBNTheme.amber)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(PBNTheme.amber.opacity(0.45), lineWidth: 1)
+                        )
+                    }
+
+                    Text("Bấm nút trên để kiểm tra tức thì: Band 9 Pro sẽ rung ngay (kể cả khi đặt trên bàn) và sáng màn hình hiển thị thẻ rẽ Tiếng Việt + Phạt nguội.")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(PBNTheme.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+        }
+    }
+
+    private var displayEngineModeCard: some View {
+        PBNCard(padding: 18) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("CHẾ ĐỘ HIỂN THỊ TRÊN BAND 9 PRO QUỐC TẾ")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .tracking(0.8)
+                        .foregroundColor(PBNTheme.sky)
+                    Spacer()
+                    Text(vm.riderSettings.bandDisplayMode.shortBadgeVi)
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(PBNTheme.emerald.opacity(0.18))
+                        .foregroundColor(PBNTheme.emerald)
+                        .clipShape(Capsule())
+                }
+
+                ForEach(BandDisplayMode.allCases) { mode in
+                    let selected = (vm.riderSettings.bandDisplayMode == mode)
+                    Button {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                            vm.riderSettings.bandDisplayMode = mode
+                        }
+                    } label: {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(selected ? PBNTheme.emerald : PBNTheme.textMuted)
+                                .padding(.top, 1)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(mode.titleVi)
+                                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                                    .foregroundColor(PBNTheme.textPrimary)
+                                    .multilineTextAlignment(.leading)
+
+                                Text(subtitleForDisplayMode(mode))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(PBNTheme.textMuted)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(12)
+                        .background(selected ? PBNTheme.emerald.opacity(0.11) : PBNTheme.canvasBottom.opacity(0.60))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(selected ? PBNTheme.emerald.opacity(0.40) : Color.white.opacity(0.06), lineWidth: 1)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func subtitleForDisplayMode(_ mode: BandDisplayMode) -> String {
+        switch mode {
+        case .hybridAuto:
+            return "Khuyên dùng: Mở bản đồ nền đen 60Hz nếu cài được RPK; tự động phát thẻ HUD Gốc Tiếng Việt sắc nét nếu chưa mở RPK hoặc Firmware Quốc tế khoá RPK."
+        case .nativeGlobalHudOnly:
+            return "Hoạt động 100% ngay lập tức trên mọi máy Band 9 Pro Quốc tế mà không cần Bước 3 — tự bật sáng màn hình báo hướng rẽ, tốc độ, đèn giao thông & Phạt nguội 330m."
+        case .rpkMiniMapOnly:
+            return "Chỉ truyền ảnh bản đồ OSM nền đen 60Hz khi bạn đang mở ứng dụng 'ProBand Map' trên mặt đồng hồ."
         }
     }
 
@@ -1391,16 +1522,36 @@ struct BandDeviceSetupTab: View {
             VStack(alignment: .leading, spacing: 14) {
                 stepHeader(
                     number: 3,
-                    done: session.installedRpkVersion >= 3,
-                    title: "Cài ProBand Map 2.1 lên cổ tay",
-                    subtitle: "Tự động đóng gói biểu tượng mới & giao diện bản đồ True-Black 60Hz trực tiếp sang Band 9 Pro (~4 giây)."
+                    done: session.installedRpkVersion >= 4 || session.rpkGlobalFallbackActive,
+                    title: "Cài Bản đồ Mini RPK 2.4 (Tuỳ chọn)",
+                    subtitle: "Bản v2.4 đã loại bỏ module gây văng trên bản Quốc tế & sửa chuẩn khung Channel-2. Nếu Firmware Quốc tế của vòng khoá RPK ngoài, app sẽ tự động dùng HUD Gốc Quốc Tế ở trên!"
                 )
+
+                if session.rpkGlobalFallbackActive {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(PBNTheme.emerald)
+                            .padding(.top, 1)
+                        Text("Đã tự động kích hoạt HUD Dẫn Đường Gốc Quốc Tế cho Band 9 Pro của bạn! Bạn có thể chuyển sang tab 'Dẫn đường' ở góc trái dưới để tìm đường và sử dụng ngay 100%.")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(PBNTheme.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .background(PBNTheme.emerald.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(PBNTheme.emerald.opacity(0.38), lineWidth: 1)
+                    )
+                }
 
                 if session.phase == .installingRpk {
                     VStack(alignment: .leading, spacing: 6) {
                         ProgressView(value: session.rpkInstallProgress)
                             .tint(PBNTheme.emerald)
-                        Text("Đang truyền gói RPK: \(Int(session.rpkInstallProgress * 100))%")
+                        Text("Đang truyền gói RPK chuẩn Quốc tế: \(Int(session.rpkInstallProgress * 100))%")
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             .foregroundColor(PBNTheme.emerald)
                     }
@@ -1412,7 +1563,7 @@ struct BandDeviceSetupTab: View {
                     } label: {
                         HStack(spacing: 7) {
                             Image(systemName: "arrow.down.app.fill")
-                            Text(session.installedRpkVersion >= 3 ? "Cài lại ProBand Map 2.1" : "Đẩy ProBand Map 2.1 lên Band")
+                            Text(session.installedRpkVersion >= 4 ? "Cài lại ProBand Map 2.4" : "Đẩy ProBand Map 2.4 lên Band")
                         }
                         .font(.system(size: 14, weight: .bold, design: .rounded))
                         .frame(maxWidth: .infinity)
@@ -1438,6 +1589,87 @@ struct BandDeviceSetupTab: View {
                                 .background(PBNTheme.cardElevated)
                                 .foregroundColor(.white)
                                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                    }
+                }
+
+                if session.isRpkInstalled {
+                    Text("Mẹo: Sau khi cài xong, nếu màn hình vòng đeo đang tắt khiến lệnh tự mở chưa bật lên, hãy vuốt danh sách ứng dụng trên Band 9 Pro và chạm mở 'ProBand Map' 1 lần.")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(PBNTheme.sky)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private var bleDiagnosticsCard: some View {
+        PBNCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showBleDiagnostics.toggle()
+                    }
+                } label: {
+                    HStack {
+                        Image(systemName: "waveform.path.ecg.rectangle")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(PBNTheme.sky)
+                        Text("Nhật ký chẩn đoán BLE thực tế (\(session.diagnosticLog.count))")
+                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                            .foregroundColor(PBNTheme.textSecondary)
+                        Spacer()
+                        Image(systemName: showBleDiagnostics ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(PBNTheme.textMuted)
+                    }
+                }
+
+                if showBleDiagnostics {
+                    if session.diagnosticLog.isEmpty {
+                        Text("Chưa có gói tin nào. Hãy bấm Kết nối ở Bước 2 để xem phản hồi trực tiếp từ Band 9 Pro.")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(PBNTheme.textMuted)
+                    } else {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(session.diagnosticLog.suffix(18).enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundColor(PBNTheme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(PBNTheme.canvasBottom.opacity(0.85))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        HStack(spacing: 10) {
+                            Button {
+                                UIPasteboard.general.string = session.diagnosticExportText
+                                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "doc.on.doc")
+                                    Text("Sao chép nhật ký")
+                                }
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(PBNTheme.cardElevated)
+                                .foregroundColor(PBNTheme.sky)
+                                .clipShape(Capsule())
+                            }
+
+                            Button {
+                                session.clearDiagnosticLog()
+                            } label: {
+                                Text("Xoá")
+                                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .foregroundColor(PBNTheme.textMuted)
+                            }
                         }
                     }
                 }

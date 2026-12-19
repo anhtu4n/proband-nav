@@ -65,8 +65,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.probandnav.ios
         PRODUCT_NAME: ProBandNav
-        MARKETING_VERSION: "2.3.0"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "2.4.0"
+        CURRENT_PROJECT_VERSION: "6"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.10"
         TARGETED_DEVICE_FAMILY: "1"

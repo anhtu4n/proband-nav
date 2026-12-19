@@ -90,6 +90,10 @@ public final class NavigationViewModel: NSObject, ObservableObject {
             locationManager.allowsBackgroundLocationUpdates = true
         }
         locationManager.pausesLocationUpdatesAutomatically = false
+        let locAuth = locationManager.authorizationStatus
+        if locAuth == .authorizedAlways || locAuth == .authorizedWhenInUse {
+            locationManager.startUpdatingLocation()
+        }
 
         bandSession.onAuthenticatedKeyHex = { [weak self] winningHex in
             guard let self else { return }
@@ -315,7 +319,13 @@ public final class NavigationViewModel: NSObject, ObservableObject {
               let rpkData = try? Data(contentsOf: rpkURL) else {
             return
         }
-        bandSession.installBundledRpk(rpkData, versionCode: 3)
+        bandSession.installBundledRpk(rpkData, versionCode: 4)
+    }
+
+    public func testBandVibrationAndHud() {
+        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+        bandSession.currentSettings = riderSettings
+        bandSession.sendHardwareTestPulse()
     }
 
     // MARK: - One-Tap Pin Phạt Nguội Camera
@@ -347,11 +357,31 @@ public final class NavigationViewModel: NSObject, ObservableObject {
     // MARK: - Route Search & Motorbike-Safe Calculation ($0 Free)
 
     public func startRouteFromInput() async {
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else {
+            bannerNotice = "Hãy nhập điểm đến, dán link Google Maps hoặc chọn nhanh Cây xăng / Gửi xe ở trên"
+            return
+        }
+
         locationManager.requestAlwaysAuthorization()
         locationManager.startUpdatingLocation()
         locationManager.startUpdatingHeading()
 
-        guard let parsed = await GoogleMapsLinkParser.resolveAndParse(searchQuery) else {
+        // Auto-connect BLE V2 in the background if user already extracted AuthKey but hasn't tapped Connect yet
+        if !bandSession.isEncryptedSessionReady,
+           MiFitnessKeyExtractor.normalizeHexKey(authKeyInput) != nil || !candidateHexKeys.isEmpty {
+            connectBand()
+        }
+
+        // Wait up to 1.2s for real iPhone GPS fix if not yet acquired
+        if lastLocation == nil {
+            for _ in 0..<6 {
+                if lastLocation != nil { break }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+        }
+
+        guard let parsed = await GoogleMapsLinkParser.resolveAndParse(trimmedQuery) else {
             bannerNotice = "Không nhận diện được địa chỉ hoặc link Google Maps"
             return
         }
@@ -380,6 +410,14 @@ public final class NavigationViewModel: NSObject, ObservableObject {
                 longitude: first.placemark.coordinate.longitude
             )
             title = first.name ?? query
+        }
+
+        // Give auto-triggered BLE V2 handshake up to 2.0s to finish encrypting before pushing the route
+        if bandSession.phase == .searching || bandSession.phase == .handshaking {
+            for _ in 0..<13 {
+                if bandSession.isEncryptedSessionReady || bandSession.phase == .error { break }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
         }
 
         self.destinationGeo = destCoord
@@ -454,14 +492,36 @@ public final class NavigationViewModel: NSObject, ObservableObject {
         self.corridorHazards = snap.hazards
         self.realRoadCountInTile = snap.roads.count
 
+        let startLoc = lastLocation ?? CLLocation(latitude: originCoord.latitude, longitude: originCoord.longitude)
+        updateCurrentStepMetrics(for: startLoc, geo: originCoord)
+
+        let etaFormatter = DateFormatter()
+        etaFormatter.locale = Locale(identifier: "en_US_POSIX")
+        etaFormatter.dateFormat = "HH:mm"
+        let avgSpeedMps = max(7.0, startLoc.speed > 2 ? startLoc.speed : 9.5)
+        self.etaString = etaFormatter.string(from: Date().addingTimeInterval(remainingDistance / avgSpeedMps))
+
         self.isNavigating = true
         self.offRouteStrikeCount = 0
-        bandSession.launchMapAppOnWrist()
         bandSession.syncRiderSettings(riderSettings)
+        bandSession.beginNavigationOnBand(
+            destinationTitle: title,
+            firstManeuver: nextManeuver,
+            firstDistanceMeters: distanceToNextTurn,
+            firstRoadName: nextRoadName,
+            speedLimit: speedLimitKmh,
+            eta: etaString,
+            remainingMeters: remainingDistance
+        )
 
-        let startLoc = lastLocation ?? CLLocation(latitude: originCoord.latitude, longitude: originCoord.longitude)
         await refreshMapScene(around: startLoc, force: true)
         await pushLivePose(for: startLoc)
+
+        if bandSession.isEncryptedSessionReady {
+            bannerNotice = "Đã truyền lộ trình sang Band 9 Pro (\(bandSession.activeEngineBadge))! Hãy nhìn màn hình đồng hồ."
+        } else {
+            bannerNotice = "Đã tính xong lộ trình — Mở tab 'Band 9 Pro' bấm Kết nối để hiển thị lên cổ tay."
+        }
     }
 
     private static func expresswayPenalty(for route: MKRoute) -> Int {
@@ -473,6 +533,35 @@ public final class NavigationViewModel: NSObject, ObservableObject {
             }
         }
         return score
+    }
+
+    public func resendCurrentNavToBand() async {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if !bandSession.isEncryptedSessionReady {
+            connectBand()
+            for _ in 0..<14 {
+                if bandSession.isEncryptedSessionReady || bandSession.phase == .error { break }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
+        guard bandSession.isEncryptedSessionReady else {
+            selectedTab = 1
+            return
+        }
+        bandSession.beginNavigationOnBand(
+            destinationTitle: destinationTitle.isEmpty ? "Điểm đến" : destinationTitle,
+            firstManeuver: nextManeuver,
+            firstDistanceMeters: distanceToNextTurn,
+            firstRoadName: nextRoadName,
+            speedLimit: speedLimitKmh,
+            eta: etaString,
+            remainingMeters: remainingDistance
+        )
+        if let loc = lastLocation {
+            await refreshMapScene(around: loc, force: true)
+            await pushLivePose(for: loc)
+        }
+        bannerNotice = "Đã phát lại lộ trình & báo rung lên Band 9 Pro (\(bandSession.activeEngineBadge))!"
     }
 
     public func stopNavigation() {

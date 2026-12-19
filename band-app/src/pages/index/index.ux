@@ -3,7 +3,7 @@
     <!-- 1. Idle / Waiting for iPhone Screen -->
     <div class="idle-screen" if="{{ viewState === 'idle' }}">
       <image class="idle-logo" src="/common/v2icons/logo_v21.png" />
-      <text class="idle-title">ProBand Map 2.1</text>
+      <text class="idle-title">ProBand Map 2.4</text>
       <text class="idle-sub">{{ deviceModelLabel }} • Luôn sáng Eco</text>
 
       <div class="status-pill">
@@ -23,7 +23,7 @@
       </div>
     </div>
 
-    <!-- 2. On-Wrist Quick Settings Screen (Haptics, Eco Brightness, Band GNSS) -->
+    <!-- 2. On-Wrist Quick Settings Screen (Haptics, Eco Brightness, Giant HUD) -->
     <div class="settings-screen" if="{{ viewState === 'settings' }}">
       <div class="settings-header">
         <text class="settings-title">Tối ưu Band 9 Pro</text>
@@ -52,9 +52,9 @@
         <text class="{{ ecoDimmer ? 'val-on' : 'val-off' }}">{{ ecoDimmer ? 'MÁT MÁY' : 'TỐI ĐA' }}</text>
       </div>
 
-      <div class="setting-row" onclick="toggleBandGnss">
-        <text class="setting-label">GPS độc lập trên Band</text>
-        <text class="{{ useBandGnssBackup ? 'val-warn' : 'val-on' }}">{{ useBandGnssBackup ? 'BẬT' : 'TIẾT KIỆM' }}</text>
+      <div class="setting-row" onclick="toggleHudModeSetting">
+        <text class="setting-label">Chế độ mũi tên HUD lớn</text>
+        <text class="{{ giantHudMode ? 'val-warn' : 'val-on' }}">{{ giantHudMode ? 'HUD LỚN' : 'BẢN ĐỒ' }}</text>
       </div>
     </div>
 
@@ -194,7 +194,6 @@ import interconnect from "@system.interconnect"
 import file from "@system.file"
 import brightness from "@system.brightness"
 import vibrator from "@system.vibrator"
-import geolocation from "@system.geolocation"
 import device from "@system.device"
 import storage from "@system.storage"
 
@@ -284,7 +283,6 @@ export default {
     this._lastOverspeedBuzzAt = 0
     this._lastTouchAt = Date.now()
     this._appliedBrightness = -1
-    this._gnssSubscribed = false
 
     this.ensureAlwaysOnScreen()
     this.loadSavedSettings()
@@ -299,6 +297,9 @@ export default {
     this.ensureAlwaysOnScreen()
     this._lastTouchAt = Date.now()
     this.applySmartBrightness()
+    if (!this._welcomed) {
+      this.sendHello()
+    }
   },
 
   onDestroy() {
@@ -308,7 +309,6 @@ export default {
     if (this._keepAwakeTimer) clearInterval(this._keepAwakeTimer)
     if (this._localPreviewTimer) clearInterval(this._localPreviewTimer)
     if (this._toastTimer) clearTimeout(this._toastTimer)
-    this.stopBandGnss()
     try {
       brightness.setKeepScreenOn({ keepScreenOn: false })
     } catch (e) {}
@@ -341,7 +341,7 @@ export default {
       ecoDimmer: this.ecoDimmer,
       ecoBrightness: this.ecoBrightness,
       activeBrightness: this.activeBrightness,
-      useBandGnssBackup: this.useBandGnssBackup,
+      useBandGnssBackup: false,
       speedToleranceKmh: this.speedToleranceKmh
     }
   },
@@ -383,11 +383,6 @@ export default {
     if (typeof cfg.ecoBrightness === "number") this.ecoBrightness = cfg.ecoBrightness
     if (typeof cfg.activeBrightness === "number") this.activeBrightness = cfg.activeBrightness
     if (typeof cfg.speedToleranceKmh === "number") this.speedToleranceKmh = cfg.speedToleranceKmh
-    if (typeof cfg.useBandGnssBackup === "boolean") {
-      this.useBandGnssBackup = cfg.useBandGnssBackup
-      if (this.useBandGnssBackup) this.startBandGnss()
-      else this.stopBandGnss()
-    }
     if (persist) this.saveSettings()
     this.applySmartBrightness()
   },
@@ -518,15 +513,16 @@ export default {
     }
 
     this._conn.onmessage = function (evt) {
-      if (self._destroyed || !evt || typeof evt.data !== "string") return
+      if (self._destroyed || !evt) return
+      const payload = evt.data !== undefined ? evt.data : evt
       self.bleConnected = true
-      self.handleIncomingJson(evt.data)
+      self.handleIncomingJson(payload)
     }
 
     this.sendHello()
     this._helloTimer = setInterval(function () {
       if (self._destroyed) return
-      if (!self._welcomed && self._helloAttempts < 10) {
+      if (!self._welcomed && self._helloAttempts < 12) {
         self._helloAttempts++
         self.sendHello()
       }
@@ -547,46 +543,12 @@ export default {
   sendHello() {
     this.sendEnvelope({
       t: "hello",
-      v: 2,
+      v: 4,
       pkg: "com.probandnav.map",
       w: this.screenWidthPx,
       h: this.screenHeightPx,
       model: this.deviceModelLabel
     })
-  },
-
-  startBandGnss() {
-    if (this._gnssSubscribed) return
-    const self = this
-    try {
-      geolocation.subscribe({
-        callback(pos) {
-          if (self._destroyed || !pos) return
-          self._gnssSubscribed = true
-          if (typeof pos.speed === "number" && isFinite(pos.speed) && pos.speed >= 0) {
-            if (Date.now() - self._motion.lastPoseAt > 1800) {
-              const kmh = Math.round(pos.speed * 3.6)
-              self.currentSpeed = kmh
-              self.isOverSpeed =
-                self.speedLimit > 0 && kmh > self.speedLimit + self.speedToleranceKmh
-            }
-          }
-        },
-        fail() {
-          self._gnssSubscribed = false
-        }
-      })
-    } catch (e) {
-      this._gnssSubscribed = false
-    }
-  },
-
-  stopBandGnss() {
-    if (!this._gnssSubscribed) return
-    this._gnssSubscribed = false
-    try {
-      geolocation.unsubscribe()
-    } catch (e) {}
   },
 
   /**
@@ -623,19 +585,35 @@ export default {
   },
 
   handleIncomingJson(raw) {
-    let msg = null
-    try {
-      msg = JSON.parse(raw)
-    } catch (e) {
-      return
+    let msg = raw
+    if (typeof raw === "string") {
+      try {
+        msg = JSON.parse(raw)
+      } catch (e) {
+        return
+      }
     }
-    if (!msg || typeof msg.t !== "string") return
+    if (!msg || typeof msg !== "object" || typeof msg.t !== "string") return
     this._welcomed = true
 
     switch (msg.t) {
       case "welcome":
-        this.statusHeadline = "Sẵn sàng dẫn đường 2.0"
+        this.statusHeadline = "Sẵn sàng dẫn đường 2.4"
         if (msg.cfg) this.applySettingsObject(msg.cfg, true)
+        break
+
+      case "test.ping":
+        this.notifyUserTouch()
+        this.statusHeadline = "Đã thông kênh iPhone!"
+        this.playHaptic("camera")
+        this.showToast("Kết nối iPhone thành công!")
+        this.sendEnvelope({
+          t: "pong",
+          v: 4,
+          model: this.deviceModelLabel,
+          w: this.screenWidthPx,
+          h: this.screenHeightPx
+        })
         break
 
       case "settings":
@@ -1018,10 +996,9 @@ export default {
     this.applySmartBrightness()
   },
 
-  toggleBandGnss() {
-    this.useBandGnssBackup = !this.useBandGnssBackup
-    if (this.useBandGnssBackup) this.startBandGnss()
-    else this.stopBandGnss()
+  toggleHudModeSetting() {
+    this.giantHudMode = !this.giantHudMode
+    if (this.masterVibrate) this.playHaptic("traffic_light")
   },
 
   startLocalPreview() {

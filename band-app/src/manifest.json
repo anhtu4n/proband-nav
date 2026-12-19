@@ -1,8 +1,8 @@
 {
   "package": "com.probandnav.map",
   "name": "ProBand Map",
-  "versionName": "2.1.0",
-  "versionCode": 3,
+  "versionName": "2.2.0",
+  "versionCode": 4,
   "minAPILevel": 1,
   "minPlatformVersion": 1000,
   "icon": "/common/v2icons/logo_v21.png",
@@ -12,7 +12,6 @@
     { "name": "system.file" },
     { "name": "system.brightness" },
     { "name": "system.vibrator" },
-    { "name": "system.geolocation" },
     { "name": "system.device" },
     { "name": "system.storage" }
   ],
